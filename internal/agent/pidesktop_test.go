@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -603,5 +604,26 @@ func TestPIDesktopThrough(t *testing.T) {
 	}
 	if PIDesktopThrough(piDesktop(home), "") != nil || PIDesktopThrough(&Agent{ID: "pi"}, "") == nil {
 		t.Fatal("through takes PI-Desktop alone")
+	}
+}
+
+// 2³²-1 does not fit in a 32-bit int. The clamp still compiles there,
+// and on a 64-bit int it is that limit.
+func TestPiDesktopU32FitsA32BitInt(t *testing.T) {
+	if piDesktopU32(0) != 0 || piDesktopU32(-3) != 0 {
+		t.Fatalf("none: %d %d", piDesktopU32(0), piDesktopU32(-3))
+	}
+	if got := piDesktopU32(128000); got != 128000 {
+		t.Fatal(got)
+	}
+	if bits.UintSize < 64 {
+		return
+	}
+	max := int64(^uint32(0))
+	if got := piDesktopU32(int(max)); int64(got) != max {
+		t.Fatalf("at the u32 limit: %d", got)
+	}
+	if got := piDesktopU32(int(max + 10)); int64(got) != max {
+		t.Fatalf("past the u32 limit: %d", got)
 	}
 }
