@@ -28,11 +28,13 @@ import (
 	"unicode/utf16"
 
 	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/claudecode"
 	"github.com/yetone/magpie/internal/desktopdir"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/netproxy"
+	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/source"
@@ -127,7 +129,9 @@ type cliSpec struct {
 }
 
 var cliSpecs = map[string]cliSpec{
-	"claude": {npm: []string{"@anthropic-ai/claude-code"}, brew: []string{"claude-code"}, scripts: true,
+	// Homebrew's claude-code cask is the stable channel, claude-code@latest
+	// the latest, which Claude Code tells a brew user to move to
+	"claude": {npm: []string{"@anthropic-ai/claude-code"}, brew: []string{"claude-code", "claude-code@latest"}, scripts: true,
 		self: func(bin, real string) []string {
 			// ~/.local/bin/claude → ~/.local/share/claude/versions/2.1.3;
 			// on Windows the binary itself, in ~/.local/bin
@@ -147,6 +151,9 @@ var cliSpecs = map[string]cliSpec{
 			return nil
 		}},
 	"gemini": {npm: []string{"@google/gemini-cli"}, brew: []string{"gemini-cli"}},
+	// Antigravity CLI: its version is read, and nothing is offered to
+	// install or update it (#7584)
+	"agy": {},
 	// DevEco Code: npm's @deveco/deveco-code, or its own installer's
 	// ~/.local/bin/deveco → ~/.local/share/deveco/versions/<v>/deveco
 	// (install), deveco.exe in ~\.local\bin on Windows (install.ps1),
@@ -708,30 +715,15 @@ func latestVersion(u *updater) string {
 	return latests.get("npm:"+u.pkg, "", 6*time.Hour, 15*time.Minute, func() (string, error) { return npmLatest(u.pkg) })
 }
 
-// npmRegistry is where npm's packages are read; a var so tests can serve one.
-var npmRegistry = "https://registry.npmjs.org/"
-
+// npmLatest is pkg's latest version as the npm registry in use says it:
+// the one set in magpie (Settings, magpie plugin registry) or in the
+// user's own setup, as their npm installs it from, npm's own only when none
+// is (plugin.NPMLatest). A mirror that doesn't answer leaves it unknown;
+// npm's own is not asked in its place (#8233).
 func npmLatest(pkg string) (string, error) {
-	c := &http.Client{Timeout: 8 * time.Second}
-	req, _ := http.NewRequest("GET", npmRegistry+pkg+"/latest", nil)
-	req.Header.Set("User-Agent", "magpie")
-	req.Header.Set("Accept", "application/json")
-	resp, err := source.Do(c, req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return "", fmt.Errorf("npm answered %s", resp.Status)
-	}
-	var r struct{ Version string }
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&r); err != nil {
-		return "", err
-	}
-	if r.Version == "" {
-		return "", errors.New("no version")
-	}
-	return r.Version, nil
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	return plugin.NPMLatest(ctx, pkg)
 }
 
 // grokReleases is where Grok's installers and grok update read the newest
@@ -934,6 +926,13 @@ func (a *Agent) CLI() (c CLI, ok bool) {
 	if bin == "" {
 		if a.ID == "claude" && a.WSL == "" {
 			c.InDesktop, c.DesktopVersion = claudeInDesktop()
+			if path, _ := claudecode.Downloaded(); path != "" {
+				// the copy magpie downloaded for its own runs (#7584): its
+				// version is shown, and no updater is offered, as magpie
+				// keeps it current itself
+				c.Path, c.Version = path, installedVersion(path)
+				return c, true
+			}
 		}
 		return c, c.App != "" || c.InDesktop
 	}
@@ -972,9 +971,9 @@ func claudeInDesktop() (here bool, version string) {
 	return claudeDesktop(home).Detected(), ""
 }
 
-// InstalledVersion is what the agent's CLI on PATH says its version is: ""
-// for an agent without a CLI magpie knows, one not on PATH, or one that
-// didn't say. Asked once per binary, like CLI's; nothing is fetched. An
+// InstalledVersion is what the agent's detected CLI says its version is: ""
+// for an agent without a CLI magpie knows or one that didn't say. Asked once
+// per binary, like CLI's; nothing is fetched. An
 // agent in a WSL distro's is what the distro's own CLI said at its probe,
 // for the kinds that ask (wslKind.version), never this machine's.
 func (a *Agent) InstalledVersion() string {
@@ -982,6 +981,9 @@ func (a *Agent) InstalledVersion() string {
 		return a.wslVersion
 	}
 	bin, _ := a.cliBin()
+	if bin == "" && a.ID == "claude" {
+		bin, _ = claudecode.Downloaded()
+	}
 	if bin == "" {
 		return ""
 	}
@@ -1087,13 +1089,21 @@ var runUpdate = func(ctx context.Context, u *updater) ([]byte, error) {
 	return cmd.CombinedOutput()
 }
 
+// npmEnv is env with the npm registry in use told to npm where it
+// wouldn't find it itself; a var for tests.
+var npmEnv = plugin.NPMEnv
+
 // updateEnv is the environment an update runs in: the proxy magpie's own
 // requests take (a SOCKS5 one bridged for bun, which can't use it: #1409),
-// and u's PATH first.
+// npm's and pnpm's registry the one in use (npmEnv, #8233), and u's PATH
+// first.
 func updateEnv(u *updater) []string {
 	env := netproxy.Env(os.Environ())
-	if u.via == "bun" {
+	switch u.via {
+	case "bun":
 		env = netproxy.EnvForBun(env)
+	case "npm", "pnpm":
+		env = npmEnv(env)
 	}
 	if u.path != "" {
 		for i, kv := range env {

@@ -280,12 +280,12 @@ func (rs *responsesSocket) serve() {
 		if m.err != nil {
 			return
 		}
-		kind := gjson.GetBytes(m.data, "type").String()
+		kind := topGet(m.data, "type").String()
 		switch kind {
 		case "response.create":
 		case "response.interrupt":
 			// nothing in flight: it ended before the ask came
-			rs.write(ctx, interruptReply("response.interrupt.failed", gjson.GetBytes(m.data, "response_id").String()))
+			rs.write(ctx, interruptReply("response.interrupt.failed", topGet(m.data, "response_id").String()))
 			continue
 		default:
 			rs.writeError(ctx, http.StatusBadRequest, "invalid_request_error", "unsupported_message",
@@ -313,11 +313,11 @@ func (rs *responsesSocket) serve() {
 					<-done
 					return
 				}
-				if gjson.GetBytes(n.data, "type").String() != "response.interrupt" {
+				if topGet(n.data, "type").String() != "response.interrupt" {
 					queued = append(queued, n)
 					continue
 				}
-				id := gjson.GetBytes(n.data, "response_id").String()
+				id := topGet(n.data, "response_id").String()
 				if !t.interrupt(id) {
 					rs.write(ctx, interruptReply("response.interrupt.failed", id))
 					continue
@@ -383,10 +383,10 @@ func (rs *responsesSocket) writeError(ctx context.Context, status int, typ, code
 
 // socketTurnRun is what a turn in flight has said so far.
 type socketTurnRun struct {
-	mu        sync.Mutex
-	ids       []string // the response ids it gave
-	cut       bool     // its reply ended before its end
-	cancelled bool
+	mu            sync.Mutex
+	ids           []string // the response ids it gave
+	cut           bool     // its reply ended before its end
+	interruptedID string   // an explicitly accepted interrupt, not a client disconnect
 }
 
 func (t *socketTurnRun) interrupt(id string) bool {
@@ -394,7 +394,7 @@ func (t *socketTurnRun) interrupt(id string) bool {
 	defer t.mu.Unlock()
 	for _, have := range t.ids {
 		if have == id {
-			t.cancelled = true
+			t.interruptedID = id
 			return true
 		}
 	}
@@ -510,16 +510,25 @@ func (rs *responsesSocket) turn(ctx context.Context, t *socketTurnRun, frame []b
 	if socketTurnBody != nil {
 		socketTurnBody(body)
 	}
-	turnID := gjson.GetBytes(body, "client_metadata.turn_id").String()
+	turnID := topGet(body, "client_metadata").Get("turn_id").String()
 	req := rs.request(ctx, body)
 	if req.Header.Get("X-Codex-Turn-State") == "" && turnID != "" && turnID == rs.stateTurn {
 		req.Header.Set("X-Codex-Turn-State", rs.turnState)
 	}
 	out := &socketTurnWriter{rs: rs, ctx: ctx, run: t, h: http.Header{},
-		codex: fromCodex(req.Header) || agentOf(req) == "codex"}
+		codex: fromCodex(req.Header) || agentOf(req) == "codex", modelMetadata: req.URL.Path == CodexPath+"/responses"}
 	rs.o.via.ServeHTTP(out, req)
 	out.finish()
 	if ctx.Err() != nil {
+		t.mu.Lock()
+		interruptedID := t.interruptedID
+		t.mu.Unlock()
+		if interruptedID != "" {
+			// The interrupt acknowledgement sends an empty output, so keep only
+			// the input so naming this response continues the conversation
+			// without replaying discarded partial output
+			rs.keep(interruptedID, held, fresh, nil)
+		}
 		return
 	}
 	if !out.ended {
@@ -610,6 +619,11 @@ func escapedSize(raw []byte) int {
 	return len(raw) + 5*(bytes.Count(raw, []byte("<"))+bytes.Count(raw, []byte(">"))+bytes.Count(raw, []byte("&")))
 }
 
+// socketPostBody owns the serialized turn. GetBody reads the same immutable bytes with an independent cursor.
+type socketPostBody struct{ *bytes.Buffer }
+
+func (socketPostBody) Close() error { return nil }
+
 // request is the POST a turn stands for: the upgrade's own request, its
 // URL, Host, address and headers, with the turn as its body.
 func (rs *responsesSocket) request(ctx context.Context, body []byte) *http.Request {
@@ -653,7 +667,13 @@ func (rs *responsesSocket) request(ctx context.Context, body []byte) *http.Reque
 	if strings.EqualFold(gjson.GetBytes(body, `client_metadata.ws_request_header_x_openai_internal_codex_responses_lite`).String(), "true") {
 		req.Header.Set("X-OpenAI-Internal-Codex-Responses-Lite", "true")
 	}
-	req.Body = io.NopCloser(bytes.NewReader(body))
+	// A small turn may be retained for the prompt card. Give that cache
+	// its own HTTP body so it cannot pin the socket's backing array.
+	if len(body) > promptBodyMax {
+		req.Body = socketPostBody{bytes.NewBuffer(body[:len(body):len(body)])}
+	} else {
+		req.Body = io.NopCloser(bytes.NewReader(body))
+	}
 	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
 	req.ContentLength = int64(len(body))
 	req.Header.Set("Content-Length", strconv.Itoa(len(body)))
@@ -670,6 +690,9 @@ type socketTurnWriter struct {
 	run   *socketTurnRun
 	h     http.Header
 	codex bool // the client is Codex's own: the backend's events are for it
+	// modelMetadata says the turn is on the Codex backend's path, where a
+	// client embedding Codex is given the model list's tag too (#7129).
+	modelMetadata bool
 
 	status int
 	stream bool
@@ -746,14 +769,16 @@ func (w *socketTurnWriter) headerFrames() [][]byte {
 	// Codex's own events, which a typed client on the socket reads as
 	// unknown variants and gives up on (as on the HTTP route, the same
 	// guard in passthrough)
-	if !w.codex {
+	if !w.codex && !w.modelMetadata {
 		return nil
 	}
 	var out [][]byte
 	meta := map[string]string{}
-	for _, k := range []string{"x-codex-turn-state", "openai-model", "x-reasoning-included"} {
-		if v := w.h.Get(k); v != "" {
-			meta[k] = v
+	if w.codex {
+		for _, k := range []string{"x-codex-turn-state", "openai-model", "x-reasoning-included"} {
+			if v := w.h.Get(k); v != "" {
+				meta[k] = v
+			}
 		}
 	}
 	if len(meta) > 0 {
@@ -764,8 +789,10 @@ func (w *socketTurnWriter) headerFrames() [][]byte {
 		b, _ := json.Marshal(map[string]any{"type": "codex.response.metadata", "headers": map[string]string{"x-models-etag": v}})
 		out = append(out, b)
 	}
-	if f := codexLimitsFrame(w.h); f != nil {
-		out = append(out, f)
+	if w.codex {
+		if f := codexLimitsFrame(w.h); f != nil {
+			out = append(out, f)
+		}
 	}
 	return out
 }
@@ -820,14 +847,14 @@ func (w *socketTurnWriter) event(data []byte) error {
 	}
 	switch e.Type {
 	case "response.created", "response.in_progress":
-		w.note(gjson.GetBytes(e.Response, "id").String())
+		w.note(topGet(e.Response, "id").String())
 	case "response.output_item.done":
 		// in the order they came, as Codex adds them to its side
 		if len(e.Item) > 0 {
 			w.items = append(w.items, append(json.RawMessage(nil), e.Item...))
 		}
 	case "response.completed":
-		w.note(gjson.GetBytes(e.Response, "id").String())
+		w.note(topGet(e.Response, "id").String())
 		w.ended, w.completed = true, true
 	case "response.incomplete", "response.failed", "response.cancelled", "error":
 		w.ended = true
@@ -913,7 +940,7 @@ func (w *socketTurnWriter) sendHTTPError() {
 	w.ended = true
 	body := bytes.TrimSpace(w.buf.Bytes())
 	var e json.RawMessage
-	if v := gjson.GetBytes(body, "error"); v.IsObject() {
+	if v := topGet(body, "error"); v.IsObject() {
 		e = json.RawMessage(v.Raw)
 	} else {
 		msg := string(body)

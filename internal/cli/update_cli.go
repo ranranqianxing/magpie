@@ -102,6 +102,19 @@ func updateMirrorCmd(args []string) error {
 			return err
 		}
 	}
+	// Settings' update source decides where the mirror is used at all
+	switch s.UpdateSource {
+	case settings.UpdateSourceSite:
+		fmt.Println("updates are read and downloaded from usemagpie.ai alone (update source: usemagpie.ai only), so no mirror is used")
+		return nil
+	case settings.UpdateSourceGitHub:
+		if s.UpdateMirror == "" {
+			fmt.Println("updates are read and downloaded from GitHub alone (update source: GitHub only)", muted.Render("· magpie update mirror <prefix> has them come through a mirror; each file is checked against the release's signed checksums"))
+			return nil
+		}
+		fmt.Println("updates are read and downloaded from GitHub alone (update source: GitHub only), through", bold.Render(s.UpdateMirror), muted.Render("· each file is checked against the release's signed checksums · magpie update mirror off goes direct"))
+		return nil
+	}
 	if s.UpdateMirror == "" {
 		fmt.Println("updates are downloaded from usemagpie.ai, and from GitHub when that fails", muted.Render("· magpie update mirror <prefix> has GitHub's come through a mirror; the checksum is still usemagpie.ai's"))
 		return nil
@@ -292,6 +305,16 @@ func updateCmd(args []string) error {
 	// the Docker image's /magpie, run as nonroot: the image is what is
 	// updated, and a replace would only fail with "permission denied"
 	if exe, err := updateExecutable(); err == nil && !update.Writable(filepath.Dir(exe)) && !updateCanElevate() && updateInContainer() {
+		// an update webhook set (Settings' UpdateHook, MAGPIE_UPDATE_HOOK)
+		// pulls it: Watchtower's, a redeploy webhook, the user's own script
+		if h := update.UpdateHook(); h.On() {
+			fmt.Println(muted.Render("  asking the update webhook at " + h.Host() + " for " + rel.Version + " …"))
+			if err := update.CallHook(context.Background(), h, rel.Version, version); err != nil { // not through --proxy: the hook is often beside the container
+				return err
+			}
+			fmt.Println(green.Render("✓"), "the update webhook at", h.Host(), "took", rel.Version+"; it updates this container from", update.Image(rel.Version))
+			return nil
+		}
 		return fmt.Errorf("this magpie runs in a container and can't replace itself; pull the image of %s (docker pull %s) and recreate the container from it", rel.Version, update.Image(rel.Version))
 	}
 	fmt.Println(muted.Render("  downloading " + update.BinaryAsset() + via(ctx) + " …"))
@@ -350,6 +373,18 @@ func restartAsk(base, version string, force bool) string {
 		n := 0
 		if r.Busy != nil {
 			n = r.Busy.Requests + r.Busy.Tools
+		}
+		if n == 0 {
+			// nothing in flight: it waits for its window to be left
+			// alone, or for the gateway to settle after a request
+			why := "once the gateway is idle"
+			if r.Using {
+				why = "once its window has been left alone for a while"
+			}
+			if r.Drain > 0 {
+				return fmt.Sprintf("magpie %s restarts into %s %s, or in %d min at the latest (magpie update --force restarts now)%s", r.Version, version, why, (r.Drain+59)/60, carried)
+			}
+			return fmt.Sprintf("magpie %s restarts into %s %s%s", r.Version, version, why, carried)
 		}
 		if r.Drain > 0 {
 			return fmt.Sprintf("magpie %s restarts into %s once the %d request(s) it would cut short are done, or in %d min at the latest, which cuts what is still running (magpie update --force restarts now)%s", r.Version, version, n, (r.Drain+59)/60, carried)

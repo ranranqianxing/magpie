@@ -371,7 +371,15 @@ var presets = []PresetDef{
 	// plan. China's is one region for both, so its models are the two
 	// plans' together; 企业版 alone is sold in Singapore too. models.dev
 	// lists just the plans' Hy models, so they are given here, and none of
-	// its catalogs names them. 个人版 was at api.lkeap.cloud.tencent.com
+	// its catalogs names them. magpie asks the plan's /models first, and
+	// these are what an editor shows when it lists none, as it did for
+	// big_yooooo on X (11-28). They are the model tables of 130060 (通用
+	// and Hy) and 130659 (广州, 新加坡), both updated 2026-11-25, read on
+	// 11-28: each model's first id, without the dashed aliases (glm-5-3,
+	// minimax-m-3-0) or the 原厂直供 deepseek/… ids, and without a model
+	// taken off or going within two weeks (minimax-m2.7 off 11-17,
+	// hy4-preview 12-07, deepseek-v4-flash-202605 12-10).
+	// 个人版 was at api.lkeap.cloud.tencent.com
 	// until Tencent moved it (ysm119 on Discord, 11-02): a provider saved
 	// there is moved (movedEndpoints).
 	//
@@ -390,18 +398,22 @@ var presets = []PresetDef{
 		KeyPlans: true, Regions: []Region{
 			{ID: "plan", Name: "Plan · China", Chat: "https://tokenhub.tencentmaas.com/plan/v3", Responses: "https://tokenhub.tencentmaas.com/plan/v3", Anthropic: "https://tokenhub.tencentmaas.com/plan/anthropic",
 				Website: "https://cloud.tencent.com/document/product/1823/130060", KeysURL: "https://console.cloud.tencent.com/tokenhub/tokenplan",
-				Models: []string{"tc-code-latest", "auto", "glm-5.3", "glm-5.3-flash", "glm-5.2", "glm-5.1", "glm-5", "kimi-k3", "kimi-k2.7-code", "kimi-k2.7-code-highspeed", "kimi-k2.6",
-					"deepseek-v4-pro-202606", "deepseek-v4-flash-202605", "deepseek-v4.1-flash", "deepseek-v4-pro", "deepseek-v4-pro-0813", "deepseek-v4-flash-0731",
-					"minimax-m3", "minimax-m2.7", "hy4-preview", "hy3", "mimo-v2.6-pro", "mimo-v2.6-flash"}},
+				Models: []string{"tc-code-latest", "auto", "hy4", "hy4-flash", "hy3",
+					"glm-5.4", "glm-5.3", "glm-5.3-flash", "glm-5.3-flashx", "glm-5.2",
+					"kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3", "kimi-k2.7-code", "kimi-k2.7-code-highspeed", "kimi-k2.6",
+					"deepseek-v4.1-flash-1017", "deepseek-v4.1-flash", "deepseek-v4-pro", "deepseek-v4-pro-0813", "deepseek-v4-pro-202606",
+					"minimax-m3.1-flash", "minimax-m3", "mimo-v2.6-pro", "mimo-v2.6-flash"}},
 			{ID: "cn", Name: "Pay as you go · China", Chat: "https://tokenhub.tencentmaas.com/v1", Responses: "https://tokenhub.tencentmaas.com/v1", Anthropic: "https://tokenhub.tencentmaas.com",
 				Website: "https://cloud.tencent.com/document/product/1823/130078", KeysURL: "https://console.cloud.tencent.com/tokenhub/apikey", Catalog: "tencent-tokenhub"},
 			{ID: "intl", Name: "Pay as you go · Global", Chat: "https://tokenhub-intl.tencentmaas.com/v1", Responses: "https://tokenhub-intl.tencentmaas.com/v1", Anthropic: "https://tokenhub-intl.tencentmaas.com",
 				Website: "https://www.tencentcloud.com/document/product/1300/78939", KeysURL: "https://console.tencentcloud.com/tokenhub/apikey", Catalog: "tencent-tokenhub"},
 			{ID: "enterprise-intl", Name: "Enterprise plan · Global", Chat: "https://tokenhub-intl.tencentmaas.com/plan/v3", Responses: "https://tokenhub-intl.tencentmaas.com/plan/v3", Anthropic: "https://tokenhub-intl.tencentmaas.com/plan/anthropic",
 				Website: "https://cloud.tencent.com/document/product/1823/130659", KeysURL: "https://console.tencentcloud.com/tokenhub/tokenplan",
-				Models: []string{"auto", "hy4-preview", "glm-5.3", "glm-5.3-flash", "glm-5.2", "kimi-k3", "kimi-k2.7-code", "kimi-k2.7-code-highspeed",
-					"minimax-m3", "deepseek-v4.1-flash", "deepseek-v4-pro", "deepseek-v4-pro-0813", "deepseek-v4-flash-0731",
-					"deepseek-v4-pro-202606", "deepseek-v4-flash-202605", "mimo-v2.6-pro", "mimo-v2.6-flash"}},
+				Models: []string{"auto", "hy4", "hy4-flash",
+					"glm-5.3", "glm-5.3-flash", "glm-5.3-flashx", "glm-5.2",
+					"kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3", "kimi-k2.7-code", "kimi-k2.7-code-highspeed",
+					"deepseek-v4.1-flash-1017", "deepseek-v4.1-flash", "deepseek-v4-pro", "deepseek-v4-pro-0813", "deepseek-v4-pro-202606",
+					"minimax-m3.1-flash", "minimax-m3", "mimo-v2.6-pro", "mimo-v2.6-flash"}},
 		}},
 	// Huawei Cloud MaaS's Token Plan: personal accounts in 西南-贵阳一, its
 	// quota spent only at the plan's own endpoints under /plan (v2 for chat
@@ -431,14 +443,14 @@ var presets = []PresetDef{
 		Website: "https://www.volcengine.com/docs/82379/1925114", KeysURL: "https://ark.volcengine.com/region:cn-beijing/apikey",
 		RegionLabel: "Plan", KeyPlans: true, Regions: []Region{
 			{ID: "coding", Name: "Coding Plan", Chat: "https://ark.cn-beijing.volces.com/api/coding/v3", Responses: "https://ark.cn-beijing.volces.com/api/coding/v3", Anthropic: "https://ark.cn-beijing.volces.com/api/coding",
-				Models: arkPlanModels, Images: arkPlanImages,
+				Models: arkPlanModels, Images: arkPlanImages, Catalog: "volcengine-coding-plan, volcengine",
 				Embeddings: []string{"doubao-embedding-vision"}},
 			{ID: "agent", Name: "Agent Plan", Chat: "https://ark.cn-beijing.volces.com/api/plan/v3", Responses: "https://ark.cn-beijing.volces.com/api/plan/v3", Anthropic: "https://ark.cn-beijing.volces.com/api/plan",
-				Models: arkPlanModels, Images: arkPlanImages,
+				Models: arkPlanModels, Images: arkPlanImages, Catalog: "volcengine-coding-plan, volcengine",
 				Embeddings: []string{"doubao-embedding-vision"},
 				Drawers:    []string{"doubao-seedream-5-0-pro", "doubao-seedream-5.0-flash", "doubao-seedream-5.5"},
 				Videos:     []string{"doubao-seedance-2.0", "doubao-seedance-2.0-fast", "doubao-seedance-2.0-mini", "doubao-seedance-2.5", "doubao-seedance-2.5-flash"}},
-			{ID: "api", Name: "Pay as you go", Chat: "https://ark.cn-beijing.volces.com/api/v3", Responses: "https://ark.cn-beijing.volces.com/api/v3", Lists: true},
+			{ID: "api", Name: "Pay as you go", Chat: "https://ark.cn-beijing.volces.com/api/v3", Responses: "https://ark.cn-beijing.volces.com/api/v3", Lists: true, Catalog: "volcengine"},
 		},
 		NoList: true},
 	{ID: "qwen", Name: "Qwen", Icon: "qwen-color", Kind: KindVendor, Catalog: "alibaba",
@@ -459,7 +471,7 @@ var presets = []PresetDef{
 	// aliyuncs.com read the plan's credits with the account's AccessKey
 	// (alibaba_usage.go); the Qwen AI platform's with a sign-in to the
 	// platform, as its own QianWen CLI does (qianwen_plan.go).
-	{ID: "qwen-token-plan", Name: "Qwen Token Plan", Short: "Qwen Plan", Icon: "qwen-color", Kind: KindVendor,
+	{ID: "qwen-token-plan", Name: "Qwen Token Plan", Short: "Qwen Plan", Icon: "qwen-color", Kind: KindVendor, Catalog: "alibaba-token-plan-cn, alibaba",
 		Chat: "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1", Anthropic: "https://token-plan.maas.qianwenaiapi.com/apps/anthropic",
 		Note:    "Qwen AI platform · subscription",
 		Website: "https://platform.qianwenai.com/docs/token-plan/overview", KeysURL: "https://platform.qianwenai.com/home/analytics/token-plan/individual",
@@ -469,7 +481,7 @@ var presets = []PresetDef{
 	// System One at /compatible-mode/v1/systemone with the same key
 	// (token-plan-decision-model; the personal plan only), so a routing
 	// group can be classified by it
-	{ID: "bailian-token-plan", Name: "Bailian Token Plan", Short: "Bailian Plan", Icon: "bailian-color", Kind: KindVendor,
+	{ID: "bailian-token-plan", Name: "Bailian Token Plan", Short: "Bailian Plan", Icon: "bailian-color", Kind: KindVendor, Catalog: "alibaba-token-plan-cn, alibaba",
 		Chat: "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1", Anthropic: "https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic",
 		Decide:  "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
 		Note:    "Alibaba Cloud Bailian · subscription",
@@ -479,7 +491,7 @@ var presets = []PresetDef{
 	// Alibaba Cloud's international Token Plan, the same plan at the
 	// Singapore host (sk-sp- keys, #2940). Its quota is read like Bailian's,
 	// with the account's AccessKey (alibaba_usage.go).
-	{ID: "alibaba-token-plan", Name: "Alibaba Cloud Token Plan", Short: "Alibaba Plan", Icon: "bailian-color", Kind: KindVendor,
+	{ID: "alibaba-token-plan", Name: "Alibaba Cloud Token Plan", Short: "Alibaba Plan", Icon: "bailian-color", Kind: KindVendor, Catalog: "alibaba-token-plan, alibaba",
 		Chat: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1", Anthropic: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic",
 		Note:    "Alibaba Cloud Model Studio · subscription",
 		Website: "https://www.alibabacloud.com/help/en/model-studio/token-plan-personal-quick-start", KeysURL: "https://modelstudio.console.alibabacloud.com/ap-southeast-1/?tab=globalset#/efm/token_plan",
@@ -493,7 +505,7 @@ var presets = []PresetDef{
 	// at token-plan.maas.qwencloudapi.com, Singapore only. Each key gets 401
 	// at the other's host, so the plan is a preset of its own as Alibaba's
 	// other two are. The plan's models are its overview's text models.
-	{ID: "qwencloud-token-plan", Name: "Qwen Cloud Token Plan", Short: "Qwen Cloud Plan", Icon: "qwen-color", Kind: KindVendor,
+	{ID: "qwencloud-token-plan", Name: "Qwen Cloud Token Plan", Short: "Qwen Cloud Plan", Icon: "qwen-color", Kind: KindVendor, Catalog: "alibaba-token-plan, alibaba",
 		Chat: "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1", Anthropic: "https://token-plan.maas.qwencloudapi.com/apps/anthropic",
 		Note:    "Qwen Cloud · subscription",
 		Website: "https://docs.qwencloud.com/token-plan/overview", KeysURL: "https://home.qwencloud.com/analytics/token-plan/individual",
@@ -623,8 +635,23 @@ var presets = []PresetDef{
 	{ID: "gmicloud", Name: "GMI Cloud", Icon: "gmicloud", Kind: KindRelay,
 		Chat:    "https://api.gmi-serving.com/v1",
 		Website: "https://www.gmicloud.ai", KeysURL: "https://console.gmicloud.ai"},
+	// Nebius Token Factory (pinmmis on X), once Nebius AI Studio: open
+	// models of every maker, as vendor/model ids, on OpenAI's chat
+	// completions at api.tokenfactory.nebius.com/v1, the key as Bearer, its
+	// list at /v1/models (docs.tokenfactory.nebius.com/api-reference). Its
+	// OpenAPI also has /v1/responses, but no doc says which models it
+	// serves, so only Chat is set. The regional hosts
+	// (api.tokenfactory.<region>.nebius.com, public-serverless) take the
+	// same key; this one serves every model and routes by itself.
+	{ID: "nebius", Name: "Nebius Token Factory", Short: "Nebius", Icon: "nebius", Kind: KindRelay, Catalog: "nebius",
+		Chat:    "https://api.tokenfactory.nebius.com/v1",
+		Website: "https://docs.tokenfactory.nebius.com", KeysURL: "https://tokenfactory.nebius.com/project/api-keys"},
 	{ID: "opencode-go", Name: "OpenCode Go", Icon: "opencode", Kind: KindRelay, Catalog: "opencode-go",
 		Chat: OpenCodeGoChat, Responses: OpenCodeGoChat, Anthropic: OpenCodeGoAnthropic,
+		// Go's decision models (Jev 1.14, Gemini Decision 1 and GPT-6 Luna
+		// Decision) are served on System One under the same key, while its
+		// model list marks them "type": "decision"
+		Decide:  "https://opencode.ai/inference/go/systemone/v1",
 		Note:    "open coding models, $10/month",
 		Website: "https://opencode.ai/docs/go", KeysURL: "https://opencode.ai/auth"},
 	// Cline's plan for open models, at the Cline API with a Cline key: the

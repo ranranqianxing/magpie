@@ -68,6 +68,17 @@ func (c *Content) add(input bool, p Part) bool {
 	return true
 }
 
+// keepAs is keep, or with whole the part trimmed and never cut: a read
+// that asks for each message as it was said (magpie sessions show
+// --full).
+func keepAs(p Part, whole bool) (Part, bool) {
+	if !whole {
+		return keep(p)
+	}
+	p.Text = strings.TrimSpace(p.Text)
+	return p, p.Text != ""
+}
+
 // keep is a part trimmed and cut to what one may be, unless it says nothing.
 func keep(p Part) (Part, bool) {
 	p.Text = strings.TrimSpace(p.Text)
@@ -87,13 +98,18 @@ func ContentOf(c Call) (Content, error) {
 		return Content{Input: []Part{}, Output: []Part{}}, ErrNotRead
 	}
 	out := Content{Input: []Part{}, Output: []Part{}}
-	if c.File == "" || c.Agent == "opencode" { // OpenCode's are rows, not lines of a file
+	if !HasContent(c.Agent) {
 		return out, errNoPlace
 	}
 	var err error
-	if c.Agent == "codex" {
+	switch {
+	case c.Agent == "agy": // a step of its transcript, found by the call's Msg
+		err = agyContent(c, out.add)
+	case c.File == "":
+		err = errNoPlace
+	case c.Agent == "codex":
 		err = codexContent(c, out.add)
-	} else {
+	default:
 		err = claudeContent(c, out.add)
 	}
 	return out, err

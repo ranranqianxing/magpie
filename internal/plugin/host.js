@@ -11,8 +11,9 @@
 // magpie gave it and sends no more than that ahead of its reader, so a slow
 // reader pauses its upstream instead of the host buffering without bound.
 // host → magpie, unasked: {event: "log", level, message} and {event:
-// "toast", ...} (what a plugin logs or shows), {event: "auth", provider}
-// (a sign-in the host saved or refreshed).
+// "toast", ...} (what a plugin logs or shows), {event: "auth", provider,
+// account, again} (a sign-in the host saved or refreshed; again when the
+// account was signed in already and only saved again).
 //
 // The plugins get what OpenCode hands them (PluginInput): a client whose
 // auth.set saves to magpie's plugin-auth.json in OpenCode's auth.json shape,
@@ -110,12 +111,41 @@ function queueLine(line) {
   }
 }
 
+// wireLineMax is the longest line magpie reads from this process, its
+// newline included (maxWireLine in host.go, told at init as lineMax). A
+// longer one is read as a child that never ends a line: magpie kills this
+// process, and every plugin's provider goes down with it (#5699).
+let wireLineMax = 32 << 20
+
+// lineFor is msg's line, or, when that would be longer than wireLineMax,
+// an error for its call in its place (cut), so only that call fails and not
+// this process. An event with no call to fail is dropped (line null). Both
+// are said in the log, by size only.
+function lineFor(msg) {
+  const line = JSON.stringify(msg) + "\n"
+  // a UTF-16 unit is at most 3 bytes of UTF-8: count only a line that may pass
+  if (line.length * 3 <= wireLineMax) return { line, cut: false }
+  const size = Buffer.byteLength(line)
+  if (size <= wireLineMax) return { line, cut: false }
+  const what = msg.id == null ? `an event (${String(msg.event).slice(0, 40)})` : "an answer"
+  queueLine(JSON.stringify({ event: "log", level: "warn", message: `plugin host: ${what} of ${size} bytes is longer than the ${wireLineMax} bytes a line may carry; ${msg.id == null ? "dropped" : "that call failed"}` }) + "\n")
+  if (msg.id == null) return { line: null, cut: true }
+  return { line: JSON.stringify({ id: msg.id, error: { message: `the plugin's answer is ${size} bytes, longer than the ${wireLineMax} bytes the plugin host may send at once` } }) + "\n", cut: true }
+}
+
 // send queues one message, ignoring whether it was written.
-const send = (msg) => queueLine(JSON.stringify(msg) + "\n").promise
+const send = (msg) => {
+  const { line } = lineFor(msg)
+  return line == null ? Promise.resolve(null) : queueLine(line).promise
+}
 
 // sendCancelable is send, with a way to give the wait up. A string is a
-// line made already (chunkLine).
-const sendCancelable = (msg) => queueLine(typeof msg === "string" ? msg : JSON.stringify(msg) + "\n")
+// line made already (chunkLine), a frame's size.
+const sendCancelable = (msg) => {
+  if (typeof msg === "string") return queueLine(msg)
+  const { line } = lineFor(msg)
+  return line == null ? { promise: Promise.resolve(null), cancel: () => {} } : queueLine(line)
+}
 
 // chunkLine is JSON.stringify({id, event: "chunk", data}) + "\n", made by
 // joining: base64 has nothing JSON escapes, and stringify scanning every
@@ -342,6 +372,7 @@ const sessions = new Map() // oauth sign-in in progress → its authorize result
 const inflight = new Map() // fetch id → its lifecycle and owned resources
 const renewing = new Map() // account → its sign-in's renewal under way
 const unrenewed = new Map() // account → its last renewal that failed: {at, secret, gone, error, n}
+const unsaved = new Map() // account → a renewal the vendor gave whose save failed: {secret (the one it replaces), fields}
 let config = { provider: {} } // what the plugins' config hooks made of it
 
 // loadWait bounds one plugin's load (its import and its plugin function)
@@ -1393,15 +1424,23 @@ function makeClient() {
           const key = keyFor(id)
           const s = scope.getStore()
           const had = s?.provider === id && s.had
+          let again = false
           const kept = await changeAuth((all) => {
             // signed out while the hook ran: it stays signed out
             if (had && !(key in all)) return false
             if (JSON.stringify(all[key]) === JSON.stringify(body)) return false
+            again = key in all
             all[key] = body
           })
           if (kept !== false) {
             forgetAccount(key)
-            send({ event: "auth", provider: providerOf(key), account: key })
+            // again: an account signed in already, saved again (a token
+            // renewed, a field the plugin keeps beside it). Its plugin's
+            // list is not asked again for it: a models hook that saves
+            // its sign-in each time it is asked had every plugin listed
+            // again at once, over and over (JackChen on Discord: 5 GB in
+            // minutes, zen-free's catalog among them)
+            send({ event: "auth", provider: providerOf(key), account: key, ...(again ? { again: true } : {}) })
           }
         }
         return { data: true }
@@ -1519,8 +1558,10 @@ async function loadPlugins(list) {
     $: Bun.$,
     // magpie's own (OpenCode has none): the plugin's options as the user
     // set them in magpie, read when wanted, so a change reaches the
-    // plugin without a restart (#2038)
-    magpie: { option: optionValue, options: optionValues, load: reportLoad, usage: reportUsage, account: keyFor },
+    // plugin without a restart (#2038). cardActions says this magpie
+    // shows a card's actions and runs auth.action, for a plugin to
+    // feature-detect before naming them
+    magpie: { option: optionValue, options: optionValues, load: reportLoad, tag: reportTag, usage: reportUsage, account: keyFor, cardActions: true },
   }
   // pi's packages and extensions are loaded as pi loads them (pi.js)
   let pi
@@ -1668,6 +1709,9 @@ async function gatewayBegin(p, signal) {
   run.timer = setTimeout(() => closeGateway(run), GATEWAY_RUN_TTL)
   run.timer.unref()
   let body = p.body
+  // whether a hook's body was taken: one that returns undefined, throws, times
+  // out or is rolled back keeps the caller's, whose bytes need no wire
+  let rewritten = false
   // The total budget bounds many installed hooks as well as one slow hook.
   const total = AbortSignal.any([signal, run.controller.signal, AbortSignal.timeout(gatewayBudget())])
   for (const h of gatewayHooks) {
@@ -1705,6 +1749,7 @@ async function gatewayBegin(p, signal) {
         if (JSON.stringify(next[key]) !== JSON.stringify(body[key])) throw new Error("context hook changed client tools, model or streaming")
       }
       if (JSON.stringify(next.config?.tools) !== JSON.stringify(body.config?.tools) || JSON.stringify(next.config?.toolConfig) !== JSON.stringify(body.config?.toolConfig)) throw new Error("context hook changed client tools")
+      if (next !== body) rewritten = true
       body = next
       run.plugins.push({ h, ctx })
     } catch {
@@ -1727,6 +1772,13 @@ async function gatewayBegin(p, signal) {
     signal.throwIfAborted()
     return null
   }
+  // No hook rewrote the body: the run's identity is all the caller needs,
+  // and it keeps the bytes it already has. Nothing the size of the request
+  // crosses the wire, so a request no hook touched never makes a line too
+  // long for magpie to read (#5699), and isn't serialized again (#5168). A
+  // rewritten one too long for a line fails this request only (lineFor),
+  // which goes as it came.
+  if (!rewritten) return { id: run.id, token: run.token, unchanged: true }
   return { id: run.id, token: run.token, body }
 }
 
@@ -2203,6 +2255,15 @@ function fromModelsDev(p, m) {
 // refused by Zed, ~30 times a minute (JZGiVvkSOA75376 on X). Signing in
 // again (another sign-in) asks at once.
 const refusedLists = new Map()
+// listErrorsSaid: by plugin, provider and account, the models hook's
+// error last logged and when. A list that fails the same way on every
+// refresh is logged once, again when what it says changes, once more
+// every listErrorEvery, and anew after a list came in: a plugin whose
+// accounts are all turned off said the same error every half hour, 210
+// lines in four days (plugins#1712). The editor still shows it each
+// time (listError).
+const listErrorsSaid = new Map()
+const listErrorEvery = 6 * 60 * 60 * 1000
 
 // signInOf is what tells one sign-in of an account from the next.
 const signInOf = (a) => JSON.stringify([a?.access ?? "", a?.refresh ?? "", a?.key ?? ""])
@@ -2225,6 +2286,10 @@ async function info(id, key, strict, limit, quiet, signal) {
     // tool offered on its Anthropic or Responses API by itself, so a
     // client's web_search goes to it as sent (#2027)
     searches: cfg?.searches === true,
+    // magpie's own field: the provider's upstream takes Claude Code's
+    // deferred tools (defer_loading, tool_reference) on its Anthropic API
+    // as Anthropic's does; without it they are sent declared (#7350)
+    deferredTools: cfg?.deferredTools === true,
     models: {},
   }
   if (md) for (const m of Object.values(md.models ?? {})) out.models[m.id] = fromModelsDev(md, m)
@@ -2257,6 +2322,8 @@ async function info(id, key, strict, limit, quiet, signal) {
       ...(typeof m.decides === "boolean" ? { decides: m.decides } : was?.decides !== undefined ? { decides: was.decides } : {}),
       // and one that searches the web by itself, asked in plain words
       ...(typeof m.searches === "boolean" ? { searches: m.searches } : was?.searches !== undefined ? { searches: was.searches } : {}),
+      // and its own few words (tagOf), as the models hook's are
+      ...(typeof m.tag === "string" ? { tag: m.tag } : was?.tag !== undefined ? { tag: was.tag } : {}),
       // and the other APIs its vendor serves it on, by their AI SDK packages
       ...(Array.isArray(m.also) ? { also: m.also } : was?.also !== undefined ? { also: was.also } : {}),
     }
@@ -2308,6 +2375,7 @@ async function info(id, key, strict, limit, quiet, signal) {
       if (out.fellBack) out.listError = l.said || "the plugin couldn't get its vendor's list"
       out.models = Object.fromEntries(Object.entries(next ?? {}).map(([k, m]) => [k, { ...m, id: k, providerID: id }]))
       refusedLists.delete(k)
+      listErrorsSaid.delete(`${h.spec}\n${id}\n${k}`)
     } catch (e) {
       // a listing that gave up waiting: what the hook gives later is no
       // list a request should be built from
@@ -2333,7 +2401,15 @@ async function info(id, key, strict, limit, quiet, signal) {
       out.listError = e?.message ?? String(e)
       // a listing the caller gave up on says its abort itself, not as if
       // the vendor had failed
-      if (!ctl.signal.aborted) send({ event: "log", level: "error", message: `${h.spec}: provider.models: ${e?.message ?? e}` })
+      if (!ctl.signal.aborted) {
+        const said = `${h.spec}: provider.models: ${e?.message ?? e}`
+        const sk = `${h.spec}\n${id}\n${k}`
+        const was = listErrorsSaid.get(sk)
+        if (!was || was.said !== said || Date.now() - was.at >= listErrorEvery) {
+          listErrorsSaid.set(sk, { said, at: Date.now() })
+          send({ event: "log", level: "error", message: said })
+        }
+      }
     }
   }
   for (const [k, m] of Object.entries(cfg?.models ?? {})) if (m?.disabled) delete out.models[k]
@@ -2439,12 +2515,22 @@ function optionValues(provider) {
 // to say it isn't known any more. Called whenever the plugin
 // likes, from its own timer: a model's load counts for five minutes from
 // the call that reported it, so a plugin that stops calling leaves its
-// models unknown, never idle. It returns the count of models taken.
+// models unknown, never idle. opts.account is the account the loads are
+// for, as magpie.account(provider) named it (Axel Burks on Discord: each
+// account's plan, permissions and pool make its load its own); without it
+// they are the provider's as a whole, the figure every account without
+// its own goes by. It is never taken from the request in hand: a timer
+// begun in one account's request keeps that request's scope, and would
+// file the provider's loads under that account alone. It returns the
+// count of models taken.
 const LOAD_MODELS = 1000
 const LOAD_MOST = 10000 // a sanity cap: 100 times full, so the UI stays sane
-function reportLoad(provider, loads) {
+function reportLoad(provider, loads, opts) {
   if (typeof provider !== "string" || !provider || provider.length > 200) throw new TypeError("magpie.load: provider must be a provider id")
   if (!loads || typeof loads !== "object" || Array.isArray(loads)) throw new TypeError("magpie.load: loads must map model ids to a number from 0 up, or null")
+  if (opts != null && (typeof opts !== "object" || Array.isArray(opts))) throw new TypeError("magpie.load: options must be an object")
+  const account = opts?.account ?? ""
+  if (account !== "" && (typeof account !== "string" || account.length > 260 || providerOf(account) !== provider)) throw new TypeError("magpie.load: account must be one of the provider's accounts, as magpie.account names it")
   const out = {}
   let n = 0
   for (const [id, v] of Object.entries(loads)) {
@@ -2455,7 +2541,35 @@ function reportLoad(provider, loads) {
     else continue
     n++
   }
-  if (n) send({ event: "load", provider, loads: out })
+  if (n) send({ event: "load", provider, ...(account ? { account } : {}), loads: out })
+  return n
+}
+
+// reportTag is magpie.tag(provider, tags): a model's tag changed while
+// the plugin runs (Axel Burks on Discord: what the vendor does now, as
+// the plugin learns it), by the model's id as the plugin lists it. tags
+// maps a model id to its whole tag, cleaned as m.tag is (tagOf; "" shows
+// none), or to null to give the model the tag it was listed with back.
+// The plugin sends the whole tag each time; nothing is added to the last.
+// A tag may come before its model is listed: it shows once the model is.
+// It stands until the plugin sends another or its host starts again, and
+// the pages show it within their next read of loads. It returns the
+// count of models taken, at most TAG_MODELS a call.
+const TAG_MODELS = 1000
+function reportTag(provider, tags) {
+  if (typeof provider !== "string" || !provider || provider.length > 200) throw new TypeError("magpie.tag: provider must be a provider id")
+  if (!tags || typeof tags !== "object" || Array.isArray(tags)) throw new TypeError("magpie.tag: tags must map model ids to a tag, or null")
+  const out = {}
+  let n = 0
+  for (const [id, v] of Object.entries(tags)) {
+    if (n >= TAG_MODELS) break
+    if (!id || id.length > 200) continue
+    if (v === null) out[id] = null
+    else if (typeof v === "string") out[id] = tagOf(v)
+    else continue
+    n++
+  }
+  if (n) send({ event: "tag", provider, tags: out })
   return n
 }
 
@@ -2529,12 +2643,12 @@ function methods(auth) {
 }
 
 // keyAsked is whether an "api" method's own questions ask its key: it has
-// prompts and an authorize that turns their answers into the key, as
+// a secret prompt and an authorize that turns its answer into the key, as
 // inkstone's and Devin's session-token method do. magpie asks no key of
 // its own beside them; one typed there went nowhere (authorize gets the
 // answers only), so the user gave the same token twice.
 function keyAsked(m) {
-  return m.type === "api" && Array.isArray(m.prompts) && m.prompts.length > 0 && typeof m.authorize === "function"
+  return m.type === "api" && Array.isArray(m.prompts) && m.prompts.some((p) => p?.type === "password") && typeof m.authorize === "function"
 }
 
 // iconOf is the picture a plugin gives its provider, magpie's own field
@@ -2585,6 +2699,19 @@ function declared(a, key) {
 function rateOf(v) {
   const n = typeof v === "string" ? Number(v.trim().replace(/^[x×]\s*|\s*[x×]$/gi, "")) : v
   return typeof n === "number" && Number.isFinite(n) && n > 0 ? n : 0
+}
+
+// tagOf reads a model's tag (m.tag): a few words of its own the plugin
+// writes to tell it apart and help pick it ("1M context", "fast, cheap"),
+// drawn beside its load badge (Axel Burks on Discord). It is plain text on
+// one line: spaces and line breaks run together, control and format
+// characters (bidi overrides, zero-width) dropped, at most TAG_CHARS
+// characters. Anything else, or nothing left, is no tag.
+const TAG_CHARS = 16
+function tagOf(v) {
+  if (typeof v !== "string") return ""
+  const s = v.replace(/\s+/g, " ").replace(/[\p{Cc}\p{Cf}]/gu, "").trim()
+  return [...s].slice(0, TAG_CHARS).join("").trim()
 }
 
 // tiersOf reads the service tiers a plugin says a model serves
@@ -2670,6 +2797,7 @@ function rowOf(id, a, keys, stored, p, own) {
     usage: typeof a.auth.usage === "function",
     checkin: typeof a.auth.checkin === "function",
     calls: typeof a.auth.calls === "function",
+    actions: typeof a.auth.action === "function",
     // its sign-ins are renewed in the background as they come due, so
     // long before expires (keepSignedIn)
     renews: keepsAlive(a.auth),
@@ -2681,6 +2809,7 @@ function rowOf(id, a, keys, stored, p, own) {
     options: optionsOf(a.auth),
     decide: p.decide === true,
     searches: p.searches === true,
+    deferredTools: p.deferredTools === true,
     maxConcurrency: concurrencyOf(a),
     maxAccounts: atOnceOf(a),
     signedIn: keys.length > 0,
@@ -2739,6 +2868,8 @@ function rowOf(id, a, keys, stored, p, own) {
         // a model that searches the web by itself, asked in plain
         // words, which magpie may search with for other models
         searches: m.searches === true,
+        // its own few words, drawn by its load badge ("" for none)
+        tag: tagOf(m.tag),
         // the other APIs its vendor serves it on besides npm's, by their AI
         // SDK packages (Open Design's amr-link serves every model on all
         // three), where a client's request is relayed as it was sent
@@ -3090,7 +3221,10 @@ function renewal(provider, key) {
   let r = renewing.get(key)
   if (r) return r
   const f = unrenewed.get(key)
-  if (f && f.secret === secretOf(stored) && (f.gone || Date.now() - f.at < retryAfter(f.n ?? 1))) return null
+  // a renewal whose save failed is saved again at once: it asks the
+  // vendor nothing (unsaved)
+  const held = unsaved.get(key)?.secret === secretOf(stored)
+  if (f && f.secret === secretOf(stored) && !held && (f.gone || Date.now() - f.at < retryAfter(f.n ?? 1))) return null
   pending++ // the host doesn't leave in the middle of it
   r = renew(provider, key, a).finally(() => {
     renewing.delete(key)
@@ -3256,9 +3390,13 @@ async function renewLocked(provider, key, a, was) {
   const at = renewAt(a, now)
   if (!at || Date.now() < at) return
   was = now
-  let got
+  // a renewal the vendor gave for this very sign-in, whose save failed:
+  // the vendor has spent its refresh token, so what it gave is saved now
+  // rather than the spent one sent again (see unsaved below)
+  const held = unsaved.get(key)
+  let got = held && held.secret === secretOf(was) ? held.fields : undefined
   try {
-    got = await inScope(provider, key, () => a.refresh(JSON.parse(JSON.stringify(was)), provider))
+    got ??= await inScope(provider, key, () => a.refresh(JSON.parse(JSON.stringify(was)), provider))
   } catch (e) {
     // the token was spent by a host that didn't wait for this one's lock
     // (a magpie from before it) and saved what it got: not signed out
@@ -3282,14 +3420,30 @@ async function renewLocked(provider, key, a, was) {
   // that one stands. Checked under the lock the save is made under, so
   // nothing comes between the two.
   const { type: _t, ...fields } = got
-  const kept = await changeAuth((all) => {
-    if (changed(all[key], was)) return false
-    all[key] = { ...was, ...fields, type: "oauth" }
-  })
+  // A save that fails (plugin-auth.json refused to be replaced: a file
+  // another program holds open on Windows, a full disk) lost what the
+  // vendor gave, and one that spends a refresh token once (MiniMax) turned
+  // the old token away at the next renewal and signed the account out
+  // (Tiemo404 on X). What it gave is kept, and saved at the next try; the
+  // sign-in on disk goes on as it is till then.
+  let kept
+  try {
+    kept = await changeAuth((all) => {
+      if (changed(all[key], was)) return false
+      all[key] = { ...was, ...fields, type: "oauth" }
+    })
+  } catch (e) {
+    unsaved.set(key, { secret: secretOf(was), fields })
+    const why = `saving the renewed sign-in: ${e?.message ?? e}`
+    failedRenewal(key, was, false, why)
+    send({ event: "log", level: "error", message: `${auths().get(provider)?.spec ?? provider}: auth.refresh: ${why}` })
+    return
+  }
+  unsaved.delete(key)
   if (kept === false) return
   unrenewed.delete(key)
   forgetAccount(key)
-  send({ event: "auth", provider, account: key })
+  send({ event: "auth", provider, account: key, again: true })
   send({ event: "signIn", provider, account: key, said: "renewed" })
 }
 
@@ -3353,7 +3507,11 @@ async function load({ provider, account, proxy }) {
 //       Antigravity), aside? (using it up doesn't
 //       stop the account), runsOutAt? (ISO or ms: when the soonest
 //       credits left in it are lost, apart from its reset, as WorkBuddy's
-//       packages end) / runsOut? (how many are lost then), credits?
+//       packages end) / runsOut? (how many are lost then), outlasts?
+//       (how much of what is left, in unit, outlasts its reset: credits
+//       it counts that don't renew with it, as the extra credits in a
+//       total that renews with the plan's; routing takes only the rest as
+//       lost at the reset), credits?
 //       (used up, the account goes on past it on credits it holds, which
 //       its vendor spends after it, as a Kiro trial's: routing asks the
 //       provider's other accounts first; sent with aside, which a magpie
@@ -3426,10 +3584,68 @@ async function usageOf(provider, account, signal) {
       aside: !!w?.aside,
       runsOutAt: when(w?.runsOutAt),
       runsOut: Math.max(0, num(w?.runsOut)),
+      outlasts: Math.max(0, num(w?.outlasts)),
       credits: !!w?.credits,
       balance: typeof w?.balance === "number" && isFinite(w.balance) ? Math.max(0, w.balance) : null, // null: not said
     })),
+    actions: actionsOf(provider, key, a, u.actions),
   }
+}
+
+// ---- card actions --------------------------------------------------------------
+
+// A usage reading may name the buttons its card shows (magpie's own field,
+// which OpenCode ignores):
+//   actions: [{ id ([a-z0-9_-]{1,40}), label, confirm? (asked before it runs) }]
+// and the plugin runs one when the user clicks it, never on its own:
+//   auth.action(getAuth, provider, { id, signal }) → {
+//     message? (what came of it, shown on the card),
+//     url? (an https page magpie opens in the browser after the click:
+//       the vendor's own page for what magpie doesn't do, as paying)
+//   }
+// A hook that throws failed, with its message. Actions are kept only
+// when the plugin has auth.action; the first 4 with an id and a label,
+// an id seen before dropped, the label capped at 40 characters and
+// confirm at 300. The ids each account's last reading named are kept,
+// and an action asks only one of those.
+const ACTION_ID = /^[a-z0-9_-]{1,40}$/
+const cardActionIDs = new Map()
+
+function actionsOf(provider, key, a, list) {
+  const out = []
+  if (typeof a.action === "function" && Array.isArray(list)) {
+    for (const x of list) {
+      if (out.length >= 4) break
+      const id = typeof x?.id === "string" ? x.id : ""
+      const label = typeof x?.label === "string" ? x.label.trim().slice(0, 40) : ""
+      if (!ACTION_ID.test(id) || !label || out.some((o) => o.id === id)) continue
+      out.push({ id, label, confirm: typeof x.confirm === "string" ? x.confirm.trim().slice(0, 300) : "" })
+    }
+  }
+  cardActionIDs.set(provider + "\x00" + key, out.map((o) => o.id))
+  return out
+}
+
+async function action({ provider, account, proxy, id }, signal) {
+  return via.run(proxy ?? "", () => actionOf(provider, account, id, signal))
+}
+
+async function actionOf(provider, account, id, signal) {
+  const a = auths().get(provider)?.auth
+  if (typeof a?.action !== "function") throw new Error(`${provider}'s plugin has no card actions`)
+  const key = accountKey(provider, account)
+  if (!readAuth()[key]) throw new Error("not signed in")
+  // a host started since the card was read reads it again first
+  if (!cardActionIDs.has(provider + "\x00" + key) && typeof a.usage === "function") await usageOf(provider, account, signal)
+  if (!(cardActionIDs.get(provider + "\x00" + key) ?? []).includes(id)) throw new Error(`the card doesn't have the action ${JSON.stringify(String(id))}`)
+  await fresh(provider, key)
+  const p = await infoOf(provider, key)
+  const r = (await inScope(provider, key, () => a.action(async () => authCopy(key), JSON.parse(JSON.stringify(p)), { id, ...(signal === undefined ? {} : { signal }) }))) ?? {}
+  let url = ""
+  try {
+    if (typeof r.url === "string" && new URL(r.url).protocol === "https:") url = new URL(r.url).href
+  } catch {}
+  return { message: typeof r.message === "string" ? r.message.slice(0, 300) : "", url }
 }
 
 // ---- check-in ----------------------------------------------------------------
@@ -3728,6 +3944,7 @@ const handlers = {
     chosen = p.options ?? {}
     if (p.loadMillis > 0) loadWait = p.loadMillis
     if (p.listMillis > 0) listWait = p.listMillis
+    if (Number.isSafeInteger(p.lineMax) && p.lineMax > 0) wireLineMax = p.lineMax
     await loadPlugins(p.plugins ?? [])
     // from here on, when magpie holds this host as the one calls go to
     watchHeavy(p.heavy)
@@ -3748,6 +3965,7 @@ const handlers = {
   usage,
   checkin,
   calls,
+  action,
   keepSignedIn,
   // setOptions takes the user's option values over, as init did: the
   // plugin reads them when it next asks (#2038)
@@ -3911,8 +4129,16 @@ rl.on("line", (line) => {
       .then(() => gatewayRequest(msg.params ?? {}, ctl.signal))
       .then(
         (result) => {
-          if (!ctl.signal.aborted) return send({ id: msg.id, result })
-          if (msg.params?.operation === "begin" && result?.id) closeGateway(gatewayRuns.get(result.id))
+          const begun = msg.params?.operation === "begin" && result?.id
+          if (ctl.signal.aborted) {
+            if (begun) closeGateway(gatewayRuns.get(result.id))
+            return
+          }
+          const { line, cut } = lineFor({ id: msg.id, result })
+          // a rewritten body too long to send back: the request goes as it
+          // came, so its run, which no one will finish, ends here
+          if (cut && begun) closeGateway(gatewayRuns.get(result.id))
+          return queueLine(line).promise
         },
         () => { if (!ctl.signal.aborted) return send({ id: msg.id, result: null }) },
       )

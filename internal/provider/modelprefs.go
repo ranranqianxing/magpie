@@ -618,6 +618,16 @@ type ModelPref struct {
 	// Tier is the model's own speed, as SetModelTier: "" usual, "priority"
 	// or "ultrafast".
 	Tier *string `json:"tier,omitempty"`
+	// Override is the reasoning levels the model takes, in place of its
+	// vendor's list's (#8107), as `magpie model spec --reasoning-override`
+	// takes them: none gives the vendor's back
+	Override *[]string `json:"override,omitempty"`
+	// FastOffered, set, is SetModelFastOffered's word: true for a model
+	// that serves Fast though its vendor's list offers no tier
+	FastOffered *bool `json:"fastOffered,omitempty"`
+	// Upstream is the provider at OpenRouter the model is sent to, as
+	// SetModelUpstream takes it: "" for OpenRouter's own choice
+	Upstream *string `json:"upstream,omitempty"`
 }
 
 // SetModelPrefs makes the changes to a provider's models, by model id, as
@@ -634,6 +644,17 @@ func SetModelPrefs(pid string, prefs map[string]ModelPref) error {
 	err := func() error {
 		for _, model := range slices.Sorted(maps.Keys(prefs)) {
 			m, ref := prefs[model], pid+"/"+model
+			// the levels it takes first: those it keeps are of them
+			if m.Override != nil {
+				if err := set(setModelEffortOverride(ref, *m.Override)); err != nil {
+					return err
+				}
+			}
+			if m.FastOffered != nil {
+				if err := set(setModelFastOffered(ref, *m.FastOffered)); err != nil {
+					return err
+				}
+			}
 			if m.Name != nil {
 				if err := set(setModelName(ref, *m.Name)); err != nil {
 					return err
@@ -684,6 +705,12 @@ func SetModelPrefs(pid string, prefs map[string]ModelPref) error {
 			// nor is its speed, which the gateway reads for each request
 			if m.Tier != nil {
 				if _, err := setModelTier(ref, *m.Tier); err != nil {
+					return err
+				}
+			}
+			// nor is its upstream at OpenRouter, read for each request
+			if m.Upstream != nil {
+				if _, err := setModelUpstream(ref, *m.Upstream); err != nil {
 					return err
 				}
 			}

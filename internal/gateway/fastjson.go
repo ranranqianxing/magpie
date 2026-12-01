@@ -1243,6 +1243,47 @@ func topMember(body []byte, key string) (val []byte, found, ok bool) {
 	return val, found, true
 }
 
+// topGet is gjson.GetBytes(body, key) for key a plain top-level name (no
+// path syntax): the first member of that name, its Index into body. A long
+// body's members are found once (longBody) and kept, where gjson walked
+// the whole conversation again for each of the dozen fields a request is
+// asked of on its way (model, thinking, temperature, tools…), and every
+// byte of it for a field it doesn't have. A short body, or one that isn't
+// a valid object, is gjson's.
+func topGet(body []byte, key string) gjson.Result {
+	at, v, long := topRaw(body, key)
+	if !long {
+		return gjson.GetBytes(body, key)
+	}
+	if v == nil {
+		return gjson.Result{}
+	}
+	r := gjson.Parse(string(v))
+	r.Index = at
+	return r
+}
+
+// topRaw is topGet's value as body's own bytes, nothing copied, and where
+// it starts; long is false when body is short or not a valid object, and
+// so not looked into.
+func topRaw(body []byte, key string) (at int, val []byte, long bool) {
+	if len(body) < validMemoMin {
+		return 0, nil, false
+	}
+	valid, members := longBody(body)
+	if !valid || members == nil {
+		return 0, nil, false
+	}
+	lead := skipJSONSpace(body, 0)
+	raw := body[lead:]
+	for _, m := range members {
+		if keyIs(raw[m.k0:m.k1], key) {
+			return lead + m.v0, raw[m.v0:m.v1:m.v1], true
+		}
+	}
+	return 0, nil, true
+}
+
 // withoutTopMember is body without its top-level members named key (every
 // one, as a body may name a key twice), every other byte as it came, the
 // comma and spaces of a member taken out going with it. A body that isn't a
@@ -1410,6 +1451,85 @@ func memberOrNil(it []byte, key string) []byte {
 	}
 	v, _ := memberOf(it, key)
 	return v
+}
+
+// gjsonList is the items of the list a gjson reader of body finds at its
+// top-level member key, read in place: the first member of that name, as
+// gjson takes it. ok is false where such a reader isn't told apart from
+// gjson's by these helpers alone: body not a valid JSON object, the name
+// given twice (a decode takes the last, gjson the first), or a value that
+// isn't a list or null, which gjson's Array reads as a list of itself. A
+// caller then asks gjson itself.
+func gjsonList(body []byte, key string, f func(item []byte) bool) (ok bool) {
+	var members []memberSpan
+	if len(body) >= validMemoMin {
+		var valid bool
+		if valid, members = longBody(body); !valid {
+			return false
+		}
+	} else if !jsonCheck(body) {
+		return false
+	}
+	raw := trimJSON(body)
+	if raw[0] != '{' {
+		return false
+	}
+	var val []byte
+	n := 0
+	eachMemberIn(raw, members, func(k, v []byte) bool {
+		if keyIs(k, key) {
+			val, n = v, n+1
+		}
+		return n < 2
+	})
+	switch {
+	case n == 0 || n == 1 && string(val) == "null":
+		return true
+	case n > 1 || val[0] != '[':
+		return false
+	}
+	eachElement(val, f)
+	return true
+}
+
+// gjsonMember is the first member named key of it, a valid JSON value,
+// as gjson's Get reads it; nil when it is not an object or has none.
+func gjsonMember(it []byte, key string) (val []byte) {
+	if len(it) == 0 || it[0] != '{' {
+		return nil
+	}
+	eachMember(it, func(k, v []byte) bool {
+		if keyIs(k, key) {
+			val = v
+			return false
+		}
+		return true
+	})
+	return val
+}
+
+// gjsonStr is gjson's Result.Str of raw, a valid JSON value: a string's
+// insides as they are when it has no escape, gjson's reading of them when
+// it has, and "" for any other kind of value. Nothing is copied for a
+// plain string: it points into raw.
+func gjsonStr(raw []byte) string {
+	if len(raw) < 2 || raw[0] != '"' {
+		return ""
+	}
+	if in := raw[1 : len(raw)-1]; bytes.IndexByte(in, '\\') < 0 {
+		return unsafe.String(unsafe.SliceData(in), len(in))
+	}
+	return gjson.ParseBytes(raw).Str
+}
+
+// gjsonString is gjson's Result.String() of raw, a valid JSON value or
+// nil for none: a string's gjsonStr, a number's or a list's or an
+// object's own text, "true" or "false", and "" for null and none.
+func gjsonString(raw []byte) string {
+	if len(raw) > 0 && raw[0] == '"' {
+		return gjsonStr(raw)
+	}
+	return gjson.ParseBytes(raw).String()
 }
 
 // marshalRaw is json.Marshal of v, or marshalPlain's encoding with

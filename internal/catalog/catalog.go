@@ -130,6 +130,11 @@ type Model struct {
 	// (gateway Request.Tier): Codex offers it the tiers of its own entry
 	// for the same model, Fast on another GPT model.
 	OwnTier bool `json:",omitempty"`
+	// FastOffered is set on a model the user said serves Fast though its
+	// vendor's list offers no tier (provider.FastOffered, #8107): Codex is
+	// offered Fast on the entry the vendor lists it under too. Not kept
+	// with a list: it is the user's, worked out each time.
+	FastOffered bool `json:"-"`
 	// CodexFast is set on a GPT model a ChatGPT account serves itself, not
 	// through a routing group: one Codex's /fast (service_tier "priority")
 	// is asked of, which OpenCode is offered as fast variants (#2379).
@@ -167,6 +172,9 @@ type Model struct {
 	// RateWas is the rate before a discount running now, when the vendor
 	// says it: Qoder's Qwen3.8-Flash at 0× with 0.1× struck through.
 	RateWas float64 `json:",omitempty"`
+	// Tag is a plugin's own few words on the model (plugin.Model's Tag),
+	// shown beside it as written; "" is none.
+	Tag string `json:",omitempty"`
 	// Reasoning is set on a model that thinks, whether or not it takes
 	// levels: mimo-v2.6-flash thinks with a switch alone (#402).
 	Reasoning bool `json:",omitempty"`
@@ -627,6 +635,9 @@ var (
 	// names are the models' names, by bare id, as most of the providers
 	// serving them give it
 	names map[string]string
+	// dates are the models' release dates (YYYY-MM-DD), by bare id, as
+	// most of the providers serving them give it (ReleasedOf)
+	dates map[string]string
 	// listed are the bare ids of every model models.dev lists, whatever it
 	// says of them: an id listed is never taken for another (renamed)
 	listed map[string]bool
@@ -703,6 +714,7 @@ func loadGen() (map[string]mdProvider, int) {
 					mdev = m
 					votes, reasons := map[string]int{}, map[string]int{}
 					named := map[string]map[string]int{}
+					dated := map[string]map[string]int{}
 					sizes, outs := map[string]map[int]int{}, map[string]map[int]int{}
 					whole := map[string]map[int]map[int]int{}
 					levels := map[string]map[string]int{}
@@ -728,6 +740,12 @@ func loadGen() (map[string]mdProvider, int) {
 								named[who] = map[string]int{}
 							}
 							named[who][x.Name]++
+						}
+						if x.ReleaseDate != "" {
+							if dated[who] == nil {
+								dated[who] = map[string]int{}
+							}
+							dated[who][x.ReleaseDate]++
 						}
 						// This vote answers what the catalog lists for the
 						// model across providers. A verified provider's toggle
@@ -872,6 +890,10 @@ func loadGen() (map[string]mdProvider, int) {
 					for id, by := range named {
 						names[id] = mostNamed(by)
 					}
+					dates = map[string]string{}
+					for id, by := range dated {
+						dates[id] = mostDated(by)
+					}
 					thinks = map[string]bool{}
 					for id, v := range reasons {
 						if v > 0 {
@@ -904,7 +926,7 @@ func Reset() {
 	gen++
 	resets.Add(1)
 	mdev, images, inputs, windows, outputs, efforts, thinks, names, listed, canonical, labs, normal = nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil
-	wholes = nil
+	wholes, dates = nil, nil
 	loadMu.Unlock()
 	if Forget != nil {
 		Forget()
@@ -1179,6 +1201,11 @@ func pricedBy(all map[string]mdProvider, at int, providers []string, id string) 
 	// and a relay's rename of a model none of them lists as given
 	// (claude-deepseek-v4.1-flash[1M] is deepseek-v4.1-flash, #1383)
 	if r, _, ok := renamed(b); ok {
+		return PricedBy(providers, r)
+	}
+	// A dotted version can be known only after the window mark comes off,
+	// too. A listed window variant still stands as its own model.
+	if r, _ := unmarked(b); r != b && !knownModel(b) {
 		return PricedBy(providers, r)
 	}
 	return Price{}, false
@@ -1672,6 +1699,17 @@ func Lists(id string) bool {
 func SeesImages(id string) bool {
 	load()
 	v, _ := lookup(id, images)
+	return v
+}
+
+// ReleasedOf is the day models.dev says a model of this id came out
+// (YYYY-MM-DD), as most of the providers it lists serving it give it,
+// found as SeesImages finds it: a relay's or a plugin's model that its
+// own list gives no date is dated as models.dev dates it. "" when it
+// doesn't know the model or gives no date.
+func ReleasedOf(id string) string {
+	load()
+	v, _ := lookup(id, dates)
 	return v
 }
 
@@ -2382,6 +2420,18 @@ func mostNamed(by map[string]int) string {
 	return best
 }
 
+// mostDated is the release date most providers give; a tie goes to the
+// earlier, the day the first of them served it.
+func mostDated(by map[string]int) string {
+	best, n := "", 0
+	for d, c := range by {
+		if c > n || c == n && d < best {
+			best, n = d, c
+		}
+	}
+	return best
+}
+
 // mostGiven is the size most providers give; a tie goes to the smaller,
 // which a prompt fits either way.
 func mostGiven(by map[int]int) int {
@@ -2521,10 +2571,14 @@ func DrawsID(id string) bool {
 // in chat with pictures: gpt-image, dall-e, imagen, flux, seedream… — not
 // gemini-*-image or gpt-5-image, which chat. iFlytek Loomy's Hy-Image
 // generators (Hy-Image-3.5-preview) draw on its images API too (#4913).
+// Z-Image draws on DashScope's native image API, not chat (#7834).
 func ImagesAPI(id string) bool {
 	id = strings.ToLower(id)
 	if FilmsID(id) || namesVideo(id) {
 		return false
+	}
+	if m := bareID(id); m == "z-image" || strings.HasPrefix(m, "z-image-") {
+		return true
 	}
 	for _, w := range []string{"gpt-image", "chatgpt-image", "dall-e", "imagen", "imagine", "qwen-image", "wanx", "wan2", "seedream", "cogview", "flux", "stable-diffusion", "sdxl", "kolors", "hidream", "sensenova-u1", "hy-image", "h3-image"} {
 		if strings.Contains(id, w) {

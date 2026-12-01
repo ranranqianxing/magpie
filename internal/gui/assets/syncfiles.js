@@ -61,36 +61,47 @@ window.davForm = function (v) {
   // server's never come in, and none here is taken away
   let except = [...(v.signInsExcept || [])];
   const exL = el("div", "sync-sub-tick sync-except");
-  const exPick = el("button", "proto pick");
-  exPick.type = "button";
-  const subName = (id) => providers?.providers?.find((p) => p.id === id)?.name || id;
-  const exPaint = () => {
-    exPick.classList.toggle("set", !!except.length);
-    exPick.replaceChildren(el("span", "", !except.length ? t("None") : except.length > 2 ? t("{n} subscriptions", { n: except.length }) : except.map(subName).join(", ")), svg(CHEV, 11, 1.6));
-  };
-  exPaint();
-  if (except.length && !providers) loadProviders().catch(() => {}).then(exPaint);
-  exPick.onclick = async (e) => {
-    e.stopPropagation();
-    if (exPick.classList.contains("open")) return closeProtoMenu();
-    if (!providers) { exPick.classList.add("busy"); await loadProviders().catch(() => {}); exPick.classList.remove("busy"); if (!exPick.isConnected) return; }
-    const opts = (providers?.providers || []).filter((p) => p.account).map((p) => ({ v: p.id, name: p.name || p.id, note: "", literalName: true }));
-    // one left out that isn't here now stays to be ticked back
-    for (const id of except) if (!opts.some((o) => o.v === id)) opts.push({ v: id, name: id, note: "", literalName: true });
-    if (!opts.length) opts.push({ v: "\x00", name: "No subscriptions yet", note: "" });
-    openProtoMenu(exPick, opts, except, (ids) => { except = ids; exPaint(); }, "Not synced", "", "left", true);
-  };
+  const exPick = el("div", "sync-except-pick");
+  // one left out that isn't here now stays, to be taken out of the field
+  const exDraw = () => provCombo("provField", exPick, {
+    items: (providers?.providers || []).filter((p) => p.account).map((p) => ({ id: p.id, name: p.name || p.id, icon: p.icon })),
+    value: except, label: "Not synced", placeholder: "None", empty: "No subscriptions yet", pick: (ids) => { except = ids; exDraw(); },
+  });
+  exDraw();
+  if (!providers) loadProviders().catch(() => {}).then(() => exPick.isConnected && exDraw());
   exL.append(el("span", "", t("Not synced")), exPick);
   const siShow = () => { siSay.hidden = exL.hidden = !si.checked; };
   siShow();
   si.onchange = siShow;
+  // the agents' own settings files, key by key (library.CollectAgentFiles):
+  // off unless picked, and what never goes is said beside it
+  const [afL, af] = tick(t("Agents' own settings: Claude Code, Codex and Pi"), !!v.agentFiles);
+  const afSay = el("div", "hint sync-agentfiles-say", t("Without keys, sign-ins, models or magpie's own entries. Nothing here is taken out, and a file is copied aside before it changes."));
+  const afShow = () => { afSay.hidden = !af.checked; };
+  afShow();
+  af.onchange = afShow;
+  // GitHub's: who the commits are by (IceCodeNew, #4579). GitHub Actions'
+  // bot unless another is named, so no sync counts in the token owner's
+  // contributions; a GitHub App's bot can go here. Sent only when it isn't
+  // the default, or wasn't before
+  const def = v.commitDefault || {};
+  const gitName = input(gh.gitName || def.name || "", t("Name"));
+  const gitEmail = input(gh.gitEmail || def.email || "", t("Email"), "email");
+  gitName.setAttribute("aria-label", t("Name"));
+  gitEmail.setAttribute("aria-label", t("Email"));
+  const asDefault = el("button", "text sync-commit-default", t("Use default"));
+  const commitL = el("div", "sync-commit-as");
+  commitL.append(el("span", "", t("Commit as")), gitName, gitEmail, asDefault);
+  const commitSay = el("div", "hint sync-commit-say", t("A GitHub App's bot: <slug>[bot] and <app id>+<slug>[bot]@users.noreply.github.com"));
+  const commitDefault = () => { const n = gitName.value.trim(), m = gitEmail.value.trim(); return !n && !m || n === def.name && m === def.email; };
+  const defShow = () => { asDefault.hidden = commitDefault(); };
+  for (const i of [gitName, gitEmail]) i.addEventListener("input", defShow);
+  defShow();
+  asDefault.onclick = () => { gitName.value = def.name || ""; gitEmail.value = def.email || ""; defShow(); };
   const what = el("div", "stack");
   what.append(provL, keysL, setL, agentsL, libL, memL);
-  const adv = el("details", "more advanced sync-advanced");
-  adv.open = v.profiles === false || !!v.usage || !!v.signIns || !!v.providerSettingsHere;
-  const advIn = el("div", "stack");
-  advIn.append(ownL, profL, useL, siL, exL, siSay, el("div", "hint", t("Usage goes as a file a day: times, tokens, models and costs, never what was said. Turn it on on each computer that shares its own.")));
-  adv.append(el("summary", "", t("Advanced")), advIn);
+  const [adv, advIn] = advFold({ cls: "advanced sync-advanced", editor: true, inner: "stack", open: v.profiles === false || !!v.usage || !!v.signIns || !!v.agentFiles || !!v.providerSettingsHere || !!gh.gitName });
+  advIn.append(commitL, commitSay, ownL, profL, useL, siL, exL, siSay, afL, afSay, el("div", "hint", t("Usage goes as a file a day: times, tokens, models and costs, never what was said. Turn it on on each computer that shares its own.")));
   const davFields = [...field(t("Address"), url, t("A folder named magpie is made in it.")),
     ...field(t("User"), user),
     ...field(t("Password"), pass)];
@@ -114,6 +125,7 @@ window.davForm = function (v) {
     for (const x of davFields) x.hidden = kind !== "webdav";
     for (const x of s3Fields) x.hidden = kind !== "s3";
     for (const x of ghFields) x.hidden = kind !== "github";
+    commitL.hidden = commitSay.hidden = kind !== "github";
     where.textContent = !active ? ""
       : kind === active ? (other ? t("Syncing here now. The {other} settings are kept, not synced to: pick {other} to see them.", { other }) : t("Syncing here now."))
       : t("{active} is synced to now. Saving moves sync here; the {active} settings are kept for moving back.", { active: syncNames[active] });
@@ -153,13 +165,16 @@ window.davForm = function (v) {
     } else if (kind === "github") {
       const m = /^github:\/\/([^/]+\/[^/]+)\/?(.*)$/i.exec(s.url);
       repo.value = m?.[1] || ""; ghPrefix.value = m?.[2] || ""; branch.value = s.branch || ""; token.value = s.password || "";
+      gitName.value = s.gitName || def.name || ""; gitEmail.value = s.gitEmail || def.email || ""; defShow();
+      if (s.gitName) adv.open = true;
     } else { url.value = s.url; user.value = s.user || ""; pass.value = s.password || ""; }
-    keys.checked = !!s.keys; agents.checked = !!s.agents; lib.checked = !!s.library; mem.checked = !!s.memory; use.checked = !!s.usage; si.checked = !!s.signIns;
+    keys.checked = !!s.keys; agents.checked = !!s.agents; lib.checked = !!s.library; mem.checked = !!s.memory; use.checked = !!s.usage; si.checked = !!s.signIns; af.checked = !!s.agentFiles;
     // left out only when the setup says so: one from before the choice syncs them
     prov.checked = s.providers !== false; sets.checked = s.settings !== false; prof.checked = s.profiles !== false;
     keysShow();
-    if (!prof.checked || use.checked || si.checked) adv.open = true;
+    if (!prof.checked || use.checked || si.checked || af.checked) adv.open = true;
     siShow();
+    afShow();
     // the kind picked as a click on it would, its thumb moved too
     to[1].querySelector(`.segs [data-seg="${kind}"]`)?.click();
     show();
@@ -197,9 +212,14 @@ window.davForm = function (v) {
     const ghFolder = ghPrefix.value.trim().replace(/^\/+|\/+$/g, "");
     if (kind === "github" && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) return t("Name the GitHub repository as owner/repo");
     if (kind === "github" && !gh.passwordSet && !token.value.trim()) return t("Enter a GitHub token with Contents read and write permission");
+    const asName = gitName.value.trim(), asEmail = gitEmail.value.trim(), custom = !commitDefault();
+    if (kind === "github" && custom && (!asName || !asEmail)) return t("Give the name and the email commits are made as, or Use default");
+    if (kind === "github" && custom && !/^[^\s<>@]+@[^\s<>@.]+(\.[^\s<>@.]+)+$/.test(asEmail)) return t("The email commits are made as must be an address");
+    if (kind === "github" && custom && /[<>]/.test(asName)) return t("The name commits are made as can't have < or > in it");
     if (!v.passphraseSet && !phrase.value) return t("Pick a passphrase: the file is sealed with it");
     const where = kind === "github"
-      ? { url: "github://" + repository + (ghFolder ? "/" + ghFolder : ""), branch: branch.value.trim(), password: token.value.trim() }
+      ? { url: "github://" + repository + (ghFolder ? "/" + ghFolder : ""), branch: branch.value.trim(), password: token.value.trim(),
+        ...(custom || gh.gitName ? { gitName: custom ? asName : "", gitEmail: custom ? asEmail : "" } : {}) }
       : kind === "s3"
       ? { url: "s3://" + b + (p ? "/" + p : ""), user: keyID.value.trim(), password: secret.value, endpoint: endpoint.value.trim(), region: region.value.trim(), pathStyle: pathStyle.checked }
       : { url: url.value.trim(), user: user.value.trim(), password: pass.value };
@@ -207,7 +227,7 @@ window.davForm = function (v) {
     // so a setup from before the choice is saved as it was
     const outs = {};
     for (const [k, c] of [["providers", prov], ["settings", sets], ["profiles", prof]]) if (!c.checked || v[k] === false) outs[k] = c.checked;
-    return { ...where, passphrase: phrase.value, keys: keys.checked, agents: agents.checked, library: lib.checked, memory: mem.checked, ...outs, ...(use.checked || v.usage ? { usage: use.checked } : {}), ...(si.checked || v.signIns ? { signIns: si.checked } : {}), ...(own.checked || v.providerSettingsHere ? { providerSettingsHere: own.checked } : {}), ...(except.length || v.signInsExcept?.length ? { signInsExcept: except } : {}) };
+    return { ...where, passphrase: phrase.value, keys: keys.checked, agents: agents.checked, library: lib.checked, memory: mem.checked, ...outs, ...(use.checked || v.usage ? { usage: use.checked } : {}), ...(si.checked || v.signIns ? { signIns: si.checked } : {}), ...(af.checked || v.agentFiles ? { agentFiles: af.checked } : {}), ...(own.checked || v.providerSettingsHere ? { providerSettingsHere: own.checked } : {}), ...(except.length || v.signInsExcept?.length ? { signInsExcept: except } : {}) };
   };
   peek.onclick = async () => {
     if (!(await openPasted())) return;
@@ -246,8 +266,10 @@ window.exportForm = function () {
   const [useL, use] = tick(t("With the usage history"), true);
   // sign-ins: off unless picked (qianxunji, curtinp118 on Discord)
   const [siL, si] = tick(t("With the sign-ins: subscription accounts and plugin sign-ins"), false);
+  // the agents' own settings: off unless picked, never a key or magpie's own
+  const [afL, af] = tick(t("With the agents' own settings: Claude Code, Codex and Pi"), false);
   const what = el("div", "stack");
-  what.append(keysL, libL, memL, useL, siL);
+  what.append(keysL, libL, memL, useL, siL, afL);
   const passF = field(t("Passphrase"), p1, t("Needed to open the file. Subscriptions aren't in it: sign in to them on the other computer."));
   const passSay = passF[1].querySelector(".hint");
   si.onchange = () => {
@@ -264,7 +286,7 @@ window.exportForm = function () {
     if (p1.value !== p2.value) return say(t("The two passphrases differ"));
     go.classList.add("busy");
     try {
-      const r = await api("backup/export", { pass: p1.value, keys: keys.checked, library: lib.checked, memory: mem.checked, usage: use.checked, signIns: si.checked });
+      const r = await api("backup/export", { pass: p1.value, keys: keys.checked, library: lib.checked, memory: mem.checked, usage: use.checked, signIns: si.checked, agentFiles: af.checked });
       ed.replaceChildren(el("div", "done", t("Saved to {path}", { path: r.path })));
     } catch (e) {
       go.classList.remove("busy");
@@ -310,8 +332,9 @@ window.importForm = function () {
   const [memL, mem] = tick(t("Bring in memory too, merged with the memories here"), true);
   const [useL, use] = tick(t("Bring in the usage history too, merged with the one here"), true);
   const [siL, si] = tick(t("Bring in the sign-ins too, when the file has them"), true);
+  const [afL, af] = tick(t("Bring in the agents' own settings too, when the file has them"), true);
   const what = el("div", "stack");
-  what.append(agentsL, libL, memL, useL, siL);
+  what.append(agentsL, libL, memL, useL, siL, afL);
   ed.append(...field(t("File"), pf), ...field(t("Passphrase"), pass), ...field("", what, t("Providers with the same id are replaced; one that came without a key keeps the key it has here. The library replaces the one here, which is kept with its backups.")));
   const go = el("button", "text primary", t("Import"));
   const cancel = el("button", "text", t("Cancel"));
@@ -321,7 +344,7 @@ window.importForm = function () {
     if (!data) return say(t("Choose a file first"));
     go.classList.add("busy");
     try {
-      const r = await api("backup/import", { data, pass: pass.value, agents: agents.checked, library: lib.checked, memory: mem.checked, usage: use.checked, signIns: si.checked });
+      const r = await api("backup/import", { data, pass: pass.value, agents: agents.checked, library: lib.checked, memory: mem.checked, usage: use.checked, signIns: si.checked, agentFiles: af.checked });
       const lines = [t("Providers: {added} added, {replaced} replaced; {profiles} profiles; {agents} agent settings changed", { added: r.Added, replaced: r.Replaced, profiles: r.Profiles, agents: r.Agents })];
       if (r.NeedKey?.length) lines.push(t("Needs a key: {names}", { names: r.NeedKey.join(", ") }));
       if (r.SignIns) lines.push(...signInsSaid(r.SignIns));
@@ -335,6 +358,11 @@ window.importForm = function () {
       if (r.Library) lines.push(t("Library brought in and written into the agents"));
       if (r.Usage != null) lines.push(t("Usage history: {n} calls added", { n: r.Usage }));
       for (const p of r.LibraryProblems || []) lines.push(t("{agent} couldn't get {what}: {error}", { agent: p.agent, what: p.what, error: p.error }));
+      const ar = r.AgentFiles, agentName = (id) => ({ claude: "Claude Code", codex: "Codex", pi: "Pi" })[id] || state?.agents?.find((a) => a.id === id)?.name || id;
+      const names = ar?.written?.map(agentName).join(t(", "));
+      if (names) lines.push(ar.backup ? t("Agents' settings put in: {names}. The files as they were are in {path}", { names, path: ar.backup }) : t("Agents' settings put in: {names}", { names }));
+      else if (ar) lines.push(t("Agents' settings: the same as here"));
+      for (const p of ar?.problems || []) lines.push(t("{agent}'s settings couldn't be put in: {error}", { agent: agentName(p.agent), error: p.error }));
       ed.replaceChildren(...lines.map((l) => el("div", "done", l)));
       refreshAfterSync();
     } catch (e) {
@@ -435,7 +463,7 @@ window.askSyncPreview = function (plan, go) {
     const head = el("div", "ehead");
     head.append(el("b", "", t("Preview of the sync")));
     ed.append(head);
-    const by = (d) => plan.parts.filter((p) => p.do === d);
+    const by = (d) => (plan.parts ?? []).filter((p) => p.do === d);
     const items = (p) => {
       const list = el("div", "sync-items");
       const shown = (p.items || []).slice(0, 8);
@@ -555,6 +583,23 @@ window.askUndoSync = function (v) {
 // sync while there is one to undo (#6428), into at: renderSync's place for
 // them, kept here so the core weighs nothing more. Under sub, the sync's
 // line, it says which parts each computer keeps as it is.
+// askOwnRow: the agent fields set back here after a sync changed them
+// (hayden4608), in place of at, with Follow the others giving them back to
+// sync.
+window.askOwnRow = function (at, v) {
+  const fields = v.own.map((f) => t("{agent} {field}", { agent: f.agent, field: t(f.field) })).join(t(", "));
+  const r = el("div", "row pref"), who = el("div", "who"), val = el("div", "val"), follow = el("button", "text", t("Follow the others"));
+  who.append(el("div", "name", t("Kept on this computer")), el("div", "sub wraps sync-own", t("{fields}: set back here after a sync changed them, so they stay as picked here.", { fields })));
+  follow.onclick = async () => {
+    follow.classList.add("busy");
+    renderSync(await api("davsync/follow", {}).catch((x) => ({ ...v, error: x.message })));
+    refreshAfterSync();
+  };
+  val.append(follow);
+  r.append(who, val);
+  at.replaceWith(r);
+};
+
 window.askPreviewRows = function (at, v, sub) {
   const left = ["providers", "settings", "profiles", "agents", "library", "memory"].filter((p) => v[p] === false);
   if (left.length) sub.after(el("div", "sub wraps sync-left", t("Stays as it is on each computer: {parts}", { parts: syncParts(left) })));

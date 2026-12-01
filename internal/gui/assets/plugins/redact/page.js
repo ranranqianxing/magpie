@@ -228,6 +228,12 @@ function maskChecked(sum) {
     const says = [];
     if (c.looked) says.push(t("{n} checked", { n: fmtN(c.looked) }), c.masked ? t("{n} masked", { n: fmtN(c.masked) }) : t("none to mask"));
     if (c.whole) says.push(t("{n} sent as written", { n: fmtN(c.whole) }));
+    // turns the local model hadn't read in time: the rules masked them
+    // alone, which only the log said (plugins#1749)
+    if (c.rules) {
+      says.push(t("{n} by the rules alone", { n: fmtN(c.rules) }));
+      b.title = t("The local model hadn't read these when their wait ran out, so the rules masked them alone");
+    }
     const tx = el("span", "tx");
     tx.append(el("span", "nm", who.name), el("span", "ct", says.join(" · ")));
     b.append(icon(who.icon || "generic"), tx);
@@ -536,7 +542,12 @@ function drawMaskList() {
     // and is in the list too
     const agents = [...new Set([...(sum?.agents || []), ...(sum?.checked || [])].map((a) => a.name))].filter((n) => n && n !== "other");
     pick("agent", "Every agent", "Agent", agents.map((n) => ({ v: n, name: maskWho(n, "agent").name })));
-    pick("provider", "Every provider", "Provider", (sum?.providers || []).map((p) => ({ v: p.name, name: maskWho(p.name, "provider").name })));
+    const pv = el("button", "sess-pick");
+    pv.type = "button";
+    const items = (sum?.providers || []).map((p) => ({ id: p.name, ...maskWho(p.name, "provider") }));
+    if (maskL.provider && !items.some((x) => x.id === maskL.provider)) items.unshift({ id: maskL.provider, ...maskWho(maskL.provider, "provider") });
+    provCombo("provPick", pv, { items, value: maskL.provider, all: "Every provider", head: "Provider", pick: (v) => maskNarrow({ provider: v || "" }) });
+    bar.append(pv);
     bar.append(maskQBox());
   }
   box.append(bar);
@@ -742,10 +753,15 @@ function maskOneOpen(key, r) {
       o.r = rec;
       drawMaskOne();
       const ps = (rec.values || []).map((x) => x.p);
+      // a read that failed (not magpie's 404 for a body it no longer
+      // holds) is said as such, never as a restart (#4045)
       const vals = ps.length ? api("masking/values", { ps }).then((x) => {
         for (const [p, v] of Object.entries(x?.values || {})) { o.vals.set(p, v); maskValues.set(p, v); }
-      }).catch(() => {}) : null;
-      const sent = api("masking/sent?key=" + key).then((x) => (typeof x?.body === "string" ? x.body : null), () => null);
+      }).catch(() => { o.unread = true; }) : null;
+      const sent = api("masking/sent?key=" + key).then((x) => (typeof x?.body === "string" ? x.body : null), (e) => {
+        if (e?.message !== "404 page not found") o.unread = true;
+        return null;
+      });
       return Promise.all([sent, vals]).then(([body]) => {
         if (maskO !== o) return;
         o.sent = body;
@@ -982,11 +998,28 @@ function maskContent(r, o, info) {
   const known = o.sent || o.vals.size;
   const views = [["here", t("Original")], ["vendor", t("What the vendor saw")], ["both", t("Side by side")]];
   const sg = segs(views, o.view, (v) => { o.view = v; drawMaskOne(); });
-  if (!known && o.sent !== undefined) for (const b of sg.querySelectorAll("button")) if (!b.getAttribute("aria-pressed") || b.getAttribute("aria-pressed") === "false") b.disabled = true;
+  // without the request's text: what is gone and why, said once under the
+  // choices and as the title of each one that can't be had (#4045). After
+  // a restart nothing of the text is left, by design: the record on disk
+  // never holds it (maskrec), so no folder or volume brings it back
+  // (brianeee2 on X, in Docker). A request held back sent nothing, and its
+  // card says so.
+  const snips = o.leaves || o.sent === undefined ? null : maskSnipTexts(r);
+  const gone = !snips || r.blocked ? ""
+    : o.unread && !known ? t("magpie couldn't read this request's text or its values just now, so only what the vendor saw can be shown.")
+    : snips.length ? (o.vals.size
+      ? t("This request's whole text is no longer in memory: magpie keeps it for the newest requests only. The lines around each value are still here.")
+      : t("What was written is kept in memory only, and magpie has restarted since. Still here: each value's kind, length and first characters, and the line around each placeholder as the vendor got it."))
+    : t("This request's text and the values masked in it were kept in memory only, never on disk, and magpie has restarted since. The record keeps each value's kind, length and first characters.");
+  if (!known && o.sent !== undefined) for (const b of sg.querySelectorAll("button")) if (!b.getAttribute("aria-pressed") || b.getAttribute("aria-pressed") === "false") {
+    b.disabled = true;
+    if (gone) b.title = gone;
+  }
   head.append(sg);
   sec.append(head);
   const view = known || o.sent === undefined ? o.view : "vendor";
   if (o.sent === undefined) return sec.append(el("div", "msk-none", t("Loading…"))), sec;
+  if (gone) sec.append(el("p", "msk-gone", gone));
 
   let items;
   if (o.leaves) {
@@ -1001,15 +1034,7 @@ function maskContent(r, o, info) {
   } else {
     // only the lines around each value are left, while memory has the
     // record: the request's whole text was in memory, and is no longer
-    items = maskSnipTexts(r).map((text) => ({ leaf: { path: "", role: "", text } }));
-    if (items.length && !r.blocked) sec.append(el("p", "msk-gone", o.vals.size
-      ? t("This request's whole text is no longer in memory: magpie keeps it for the newest requests only. The lines around each value are still here.")
-      : t("What was written is kept in memory only, and magpie has restarted since. Still here: each value's kind, length and first characters, and the line around each placeholder as the vendor got it.")));
-    // after a restart nothing of the text is left, by design: the record on
-    // disk never holds it (maskrec), so no folder or volume brings it back
-    // (brianeee2 on X, in Docker). A request held back sent nothing, and
-    // its card says so.
-    else if (!items.length && !r.blocked) sec.append(el("p", "msk-gone", t("This request's text and the values masked in it were kept in memory only, never on disk, and magpie has restarted since. The record keeps each value's kind, length and first characters.")));
+    items = snips.map((text) => ({ leaf: { path: "", role: "", text } }));
   }
   const list = el("div", "msk-msgs" + (view === "both" ? " both" : ""));
   if (view === "both") {

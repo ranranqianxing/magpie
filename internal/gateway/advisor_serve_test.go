@@ -5,9 +5,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/tidwall/gjson"
 
@@ -27,12 +30,16 @@ type advisedUpstream struct {
 }
 
 func (u *advisedUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/models" {
+		io.WriteString(w, `{"data":[{"id":"gemini-4-hydrogen","name":"gemini-4-hydrogen","model_picker_enabled":true,"policy":{"state":"enabled"},"supported_endpoints":["/chat/completions"],"capabilities":{"type":"chat"}}]}`)
+		return
+	}
 	b, _ := io.ReadAll(r.Body)
 	q := gjson.ParseBytes(b)
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	w.Header().Set("Content-Type", "text/event-stream")
-	if q.Get("model").String() == "adv-pro" {
+	if q.Get("model").String() == "adv-pro" || q.Get("model").String() == "gemini-4-hydrogen" {
 		u.advisor = append(u.advisor, string(b))
 		if u.fail != 0 {
 			w.WriteHeader(u.fail)
@@ -65,6 +72,11 @@ func (u *advisedUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // advisedSetup saves an executor provider (v, glm-5.1) and an advisor's
 // (adv, adv-pro) at one advisedUpstream.
 func advisedSetup(t *testing.T) *advisedUpstream {
+	u, _ := advisedSetupWithURL(t)
+	return u
+}
+
+func advisedSetupWithURL(t *testing.T) (*advisedUpstream, string) {
 	t.Helper()
 	fresh(t)
 	u := &advisedUpstream{}
@@ -78,7 +90,7 @@ func advisedSetup(t *testing.T) *advisedUpstream {
 			t.Fatal(err)
 		}
 	}
-	return u
+	return u, srv.URL
 }
 
 // sendAdvised is Claude Code's advised turn, body, streamed or not, and
@@ -196,6 +208,40 @@ func TestAdvisorServedForAVendorModel(t *testing.T) {
 		if !strings.Contains(exec[1], "Check the tests first.") {
 			t.Fatalf("stream=%t: the advice never reached the model: %s", stream, exec[1])
 		}
+	}
+}
+
+// A Copilot Gemini advisor gets the same thinking room as an ordinary
+// Copilot request. adviceFor starts at 4096, then the translated Chat
+// request must leave room for Gemini's default thinking.
+func TestAdvisorCopilotGeminiGetsThinkingRoom(t *testing.T) {
+	u, apiURL := advisedSetupWithURL(t)
+	os.MkdirAll(filepath.Dir(provider.Path()), 0o755)
+	if err := os.WriteFile(filepath.Join(filepath.Dir(provider.Path()), "logins.json"), mustJSON([]map[string]any{
+		{"agent": "copilot", "user": "hubot", "plan": "Pro", "on": true, "seen": time.Now(), "auth": map[string]string{"oauth_token": "gho_hubot_advisor"}},
+	}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/token") {
+			json.NewEncoder(w).Encode(map[string]any{"token": "sess-advisor", "expires_at": time.Now().Add(time.Hour).Unix(), "endpoints": map[string]string{"api": apiURL}})
+			return
+		}
+		io.WriteString(w, `{"copilot_plan":"individual"}`)
+	}))
+	t.Cleanup(gh.Close)
+	oldTok, oldUser := provider.CopilotTokenURL, provider.CopilotUserURL
+	provider.CopilotTokenURL, provider.CopilotUserURL = gh.URL+"/token", gh.URL+"/user"
+	t.Cleanup(func() { provider.CopilotTokenURL, provider.CopilotUserURL = oldTok, oldUser })
+
+	sendAdvised(t, New(), advisorTurn("v/glm-5.1", "copilot/gemini-4-hydrogen"), false)
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if len(u.advisor) != 1 {
+		t.Fatalf("%d advisor requests, want 1", len(u.advisor))
+	}
+	if got := gjson.Get(u.advisor[0], "max_tokens").Int(); got != adviceMaxTokens+24000 {
+		t.Fatalf("advisor max_tokens %d, want %d: %s", got, adviceMaxTokens+24000, u.advisor[0])
 	}
 }
 
@@ -333,8 +379,123 @@ func TestAdvisedHere(t *testing.T) {
 		{"no advisor", v, provider.Chat, "glm-5.1", claudeCodeTurn("v/glm-5.1", "x"), false},
 		{"client's own advisor", v, provider.Chat, "glm-5.1", strings.Replace(advisorTurn("v/glm-5.1", "relay/claude-opus-5-5"), `{"name":"Read"`, `{"name":"advisor","input_schema":{"type":"object"}},{"name":"Read"`, 1), false},
 	} {
-		if got := advisedHere(c.p, provider.Anthropic, c.to, c.model, []byte(c.body), nil); got != c.want {
+		if got := advisedHere(nil, c.p, provider.Anthropic, c.to, c.model, []byte(c.body), nil); got != c.want {
 			t.Errorf("%s: advisedHere %t, want %t", c.name, got, c.want)
 		}
+	}
+}
+
+// Claude Desktop and other agents send the advisor model under their listed
+// aliases or spellings (mythos-magpie-<n>, magpie-<n>.anthropic.<model>,
+// anthropic/magpie-<n>, desktopTierAlias, flat ~, dashed Claude versions,
+// :effort, [1m], un-restarted DesktopTiers picks, and auto/ refs with auto
+// groups off): advisedHere, readAdvised and translate resolve it via
+// advisorNamed so magpie runs the advisor instead of stripping it.
+func TestAdvisorDesktopAliasServed(t *testing.T) {
+	u := advisedSetup(t)
+	if err := provider.SetModelEfforts("adv/adv-pro", []string{"low", "high"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.Save(provider.Provider{ID: "adv2", Name: "Adv2", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: []string{"adv-pro"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.Save(provider.Provider{ID: "relay", Name: "Relay", Key: "k", Anthropic: "http://127.0.0.1:1", Models: []string{"claude-opus-5-5", "claude-sonnet-5-5"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.SetModelEfforts("relay/claude-opus-5-5", []string{"low", "high"}); err != nil {
+		t.Fatal(err)
+	}
+	var execAlias, advAlias, relayOpusAlias string
+	shown, _ := provider.CatalogFor("claude-desktop")
+	for _, e := range shown {
+		switch e.ID {
+		case "v/glm-5.1":
+			execAlias = DesktopID(e)
+		case "adv/adv-pro":
+			advAlias = DesktopID(e)
+		case "relay/claude-opus-5-5":
+			relayOpusAlias = DesktopID(e)
+		}
+	}
+	if !strings.HasPrefix(execAlias, "anthropic/magpie-") || !strings.HasPrefix(advAlias, "mythos-magpie-") || !strings.HasPrefix(relayOpusAlias, "magpie-") {
+		t.Fatalf("unexpected desktop aliases: exec=%q adv=%q relayOpus=%q", execAlias, advAlias, relayOpusAlias)
+	}
+
+	rp, err := provider.Find("relay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vp, err := provider.Find("v")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name  string
+		p     provider.Provider
+		to    provider.Protocol
+		model string
+		adv   string
+		want  bool
+	}{
+		{"native desktop alias", *rp, provider.Anthropic, "claude-sonnet-5-5", relayOpusAlias, false},
+		{"vendor with mythos-magpie", *vp, provider.Chat, "glm-5.1", advAlias, true},
+		{"vendor with mythos-magpie 1M", *vp, provider.Chat, "glm-5.1", advAlias + "[1m]", true},
+		{"vendor with mythos-magpie effort", *vp, provider.Chat, "glm-5.1", advAlias + ":high[1m]", true},
+		{"vendor with flat 1M", *vp, provider.Chat, "glm-5.1", "adv~adv-pro[1m]", true},
+		{"vendor with anthropic/magpie", *vp, provider.Chat, "glm-5.1", execAlias, true},
+		{"relay with other mythos-magpie", *rp, provider.Anthropic, "claude-sonnet-5-5", advAlias, true},
+	} {
+		if got := advisedHere(nil, c.p, provider.Anthropic, c.to, c.model, []byte(advisorTurn("v/glm-5.1", c.adv)), nil); got != c.want {
+			t.Errorf("%s: advisedHere %t, want %t", c.name, got, c.want)
+		}
+	}
+
+	// An auto/<model> advisor ref keeps working after the user turns off
+	// auto groups (AutoStandInFor).
+	if err := provider.SetAutoGroups(false); err != nil {
+		t.Fatal(err)
+	}
+	if !advisedHere(nil, *vp, provider.Anthropic, provider.Chat, "glm-5.1", []byte(advisorTurn("v/glm-5.1", "auto/adv-pro")), nil) {
+		t.Fatal("auto/adv-pro dropped when auto groups are off")
+	}
+	if err := provider.SetAutoGroups(true); err != nil {
+		t.Fatal(err)
+	}
+
+	s := New()
+	// Alias with :high[1m] suffix resolves to the served advisor model.
+	blocks := sendAdvised(t, s, advisorTurn(execAlias, advAlias+":high[1m]"), false)
+	if got := blockTypes(blocks); got != "text,server_tool_use,advisor_tool_result,text" {
+		t.Fatalf("blocks %s: %v", got, blocks)
+	}
+	content, _ := blocks[2]["content"].(map[string]any)
+	if content["type"] != "advisor_result" || content["text"] != "Check the tests first." {
+		t.Fatalf("advice %v", content)
+	}
+	u.mu.Lock()
+	if len(u.advisor) != 1 || gjson.Get(u.advisor[0], "model").String() != "adv-pro" {
+		t.Fatalf("advisor requests %v", u.advisor)
+	}
+	u.advisor = nil
+	u.mu.Unlock()
+
+	// Un-restarted Claude Desktop session asking for Claude's own tier id
+	// resolves through DesktopTiers.
+	if err := SetDesktopTier("opus", "adv/adv-pro"); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("POST", "/v1/messages?beta=true", strings.NewReader(strings.Replace(advisorTurn(execAlias, "claude-fable-5-2"), `"claude-fable-5-2"`, `"claude-opus-4-7"`, 1)))
+	req.Header.Set("User-Agent", "claude-cli/2.1.321 (external, claude-desktop)")
+	req.Header.Set("Authorization", "Bearer "+Token)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	u.mu.Lock()
+	advCount := len(u.advisor)
+	u.mu.Unlock()
+	if advCount != 1 {
+		t.Fatalf("desktop tier advisor called %d times, want 1: %s", advCount, rec.Body.String())
 	}
 }

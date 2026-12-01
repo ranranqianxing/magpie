@@ -87,8 +87,7 @@
   // with several, the reader picks one by name
   const signInTo = (b, outs, ev) => {
     if (outs.length === 1) return pluginSignIn(outs[0].id, ev);
-    openProtoMenu(b, outs.map((x) => ({ v: x.id, name: subName(x), literalName: true, note: "" })), "",
-      (id, e) => pluginSignIn(id, e), "Sign in to which subscription", "", "right");
+    provCombo("provPop", b, { items: outs.map((x) => ({ id: x.id, name: subName(x), icon: x.icon })), head: "Sign in to which subscription", align: "right", pick: (id, e) => pluginSignIn(id, e) });
   };
   // whether version a comes after b in semver's order, as update.Newer
   const newer = (a, b) => {
@@ -166,10 +165,13 @@
     npm: { version: r.version || "", publisher: r.owner, repository: r.url, license: r.license, weekly: 0 },
   });
   // A failed ask is said, with why, list or not (till on Discord); a list
-  // had before stands. again: Try again, which asks GitHub at once.
+  // had before stands. again: Try again, which asks GitHub at once. A list
+  // older than its ten minutes comes at once, marked stale, and is asked
+  // again with wait, drawn when GitHub's answer is in (the owner, 11-27).
   async function loadTagged(again) {
     try {
-      const r = await api("plugins/github" + (again ? "?again=1" : ""));
+      const r = await api("plugins/github" + (again === "wait" ? "?wait=1" : again ? "?again=1" : ""));
+      if (r.stale && !again) loadTagged("wait").then(drawBody);
       const got = (r.repos || []).map(ghListing);
       if (!(r.error && !got.length && tagged?.length)) tagged = got;
       taggedErr = r.error || "";
@@ -229,11 +231,18 @@
   }
 
   async function load() {
+    backAt = performance.now();
     window.pmPartners?.again();
     if (!mine && !listings) draw();
+    const mineIn = loadMine().then(() => { draw(); window.renderPluginDot?.(); });
+    const listed = loadListings().then(draw);
+    // npm is asked of the listings and what is installed, never of
+    // GitHub's list: it doesn't wait for it (the week did, ~20s on a
+    // first look: the owner, 11-27)
+    Promise.all([mineIn, listed]).then(() => askNPM());
     const parts = [
-      loadMine().then(() => { draw(); window.renderPluginDot?.(); }),
-      loadListings().then(draw),
+      mineIn,
+      listed,
       loadTagged().then(drawBody),
       loadBuiltins(),
       providers ? null : loadProviders().then(drawBody, () => {}),
@@ -251,10 +260,43 @@
     import("./pluginpartners.js").then(drawBody, () => {});
     import("./pluginglide.js").catch(() => {});
     await Promise.all(parts);
-    askNPM();
     askGit();
+    awaitNamed();
   }
   window.loadPlugins = load;
+  // pluginsBack: the window back on this page (app.js load, on focus or
+  // shown again). What's installed and its sign-ins are read again, with
+  // npm's newest versions of the installed ones as the server kept them
+  // (an hour; Check for updates asks npm now), at most every 15 s, and
+  // drawn only when something changed. Never while the reader is mid-way:
+  // an action or a check running, an editor or a question open, a menu or
+  // a dialog up, a field of the page being typed in.
+  let backAt = 0;
+  const midway = (f = document.activeElement) => busy.size || checking || editing || asking || !$("#modal").hidden ||
+    $(".pop:not([hidden])") || page.contains(f) && f.matches("input,textarea,[contenteditable]");
+  window.pluginsBack = async () => {
+    if (!mine || performance.now() - backAt < 15e3 || midway()) return;
+    const mark = backAt = performance.now();
+    let m, p;
+    try { [m, p] = await Promise.all([api("plugins"), api("providers")]); } catch { return; }
+    const ns = (m.plugins || []).filter((e) => onNPM(e.spec)).map((e) => name(e.spec));
+    if (ns.length) try { Object.assign(npm, (await api("plugins/npm?names=" + encodeURIComponent(ns))).npm); } catch {}
+    // read since (an action's, the page's own load): that one stands
+    if (backAt !== mark) return;
+    if (view !== "plugins" || midway()) { backAt = 0; return; }
+    const was = JSON.stringify([mine, providers?.plugins]);
+    mine = m;
+    providers = p;
+    if (m.jsRoutings) state.jsRoutings = m.jsRoutings;
+    failed = "";
+    merge();
+    if (JSON.stringify([mine, providers?.plugins]) === was) return;
+    window.loadPluginPages?.();
+    window.agentsStale?.();
+    draw();
+    window.renderPluginDot?.();
+    askGit(true);
+  };
   // the sidebar's dot, followed: Plugins opens on Installed, where the
   // plugins with an update are named at the top
   window.pluginTabTo = (id) => { tab = id; };
@@ -290,13 +332,18 @@
   };
 
   async function refresh() {
+    backAt = performance.now();
     // a plugin installed, switched on or off, or removed brings its
     // page's tab, or takes it, now: not on the Plugins page's next load
     window.loadPluginPages?.();
+    // ...and an agent it adds or takes is read when Agents is opened next
+    window.agentsStale?.();
     try {
       const [m, p] = await Promise.all([api("plugins"), api("providers")]);
       mine = m;
       providers = p;
+      // a routing the plugin serves is in every routing picker at once
+      if (m.jsRoutings) state.jsRoutings = m.jsRoutings;
       merge();
       // the Providers page owns the dialog as it draws: only drawn when shown
       if (view === "providers") renderProviders();
@@ -305,6 +352,36 @@
     window.renderPluginDot?.();
     askNPM(true);
     askGit(true);
+    awaitNamed();
+  }
+  // A plugin installed a moment ago has no subscriptions yet: the host
+  // lists them in the background (plugin.Cached), so its card said
+  // Installed where Sign in belongs until the page was opened again (the
+  // owner, 11-27). The page asks again each second till the plugins have
+  // answered (named), a minute at most, and draws what changed.
+  let namedTimer = 0;
+  function awaitNamed(tries = 0) {
+    clearTimeout(namedTimer);
+    if (tries >= 60 || !mine?.plugins?.some((e) => !e.off && !e.named)) return;
+    namedTimer = setTimeout(async () => {
+      if (view !== "plugins") return;
+      if (midway()) return awaitNamed(tries + 1);
+      const mark = backAt;
+      let m, p;
+      try { [m, p] = await Promise.all([api("plugins"), api("providers")]); } catch { return awaitNamed(tries + 1); }
+      // a read made since (an action's, the page's own load) stands
+      if (backAt !== mark || view !== "plugins" || midway()) return awaitNamed(tries + 1);
+      const was = JSON.stringify([mine, providers?.plugins]);
+      mine = m;
+      providers = p;
+      if (m.jsRoutings) state.jsRoutings = m.jsRoutings;
+      merge();
+      if (JSON.stringify([mine, providers?.plugins]) !== was) {
+        draw();
+        window.renderPluginDot?.();
+      }
+      awaitNamed(tries + 1);
+    }, 1000);
   }
 
   async function act(pkg, op, body, done) {
@@ -666,6 +743,9 @@
   // that has come, and for a short list, every card is drawn
   let vg;
   const inst = { kind: "", src: "" }, iload = () => iload.p ||= import("./plugininstalled.js").then(drawBody, () => {});
+  // what each version changed (plugins#1736): an update's What's new, a
+  // plugin's Changelog
+  const cload = () => cload.p ||= import("./pluginchanges.js").catch(() => {});
   const vload = () => vload.p = vload.p || import("./plugingrid.js").then(() => vg = pmVirtualGrids(page, card, () => body, drawBody), () => {});
   function cardGrid(list) {
     const g = el("div", "pm-grid");
@@ -778,7 +858,9 @@
     return box;
   }
   function recSection(all) {
-    const p = npmAnswered && (countsGone || window.pmCounts?.answered)
+    // GitHub's list too: a repository there can lead Most used or Most
+    // liked, so the ranks don't move once drawn
+    const p = npmAnswered && tagged && (countsGone || window.pmCounts?.answered)
       ? weekPicks?.(all, { usersOf, likesOf, hotOf, byHot, entryOf }) : undefined;
     if (p === null) return null;
     const sec = el("section", "pm-sec pm-recs");
@@ -1032,9 +1114,33 @@
     // the body is made once, so the GitHub section's field stays in the page
     body = body || el("div", "lib-body pm-body");
     replaceKeeping(page, [head(), body]);
+    shelfKept = false;
     drawBody();
-    page.scrollTop = scroll;
+    if (!shelfKept) page.scrollTop = scroll;
     vg?.now();
+  }
+
+  // A draw keeps the shelf the reader is on where it was. The view keeps its
+  // scroll, so a section above that changes height (the week's skeleton
+  // giving way to its picks, or to nothing) moved every shelf under it: the
+  // Agents a click had brought to the top went 300 to 700px up (#7810).
+  let shelfKept = false;
+  function shelfInSight() {
+    if (!body || page.scrollTop <= 0) return null;
+    const top = page.getBoundingClientRect().top;
+    const s = [...body.querySelectorAll(":scope > .pm-sec[data-kind]")].find((x) => x.getBoundingClientRect().bottom > top + 1);
+    return s && { kind: s.dataset.kind, at: s.getBoundingClientRect().top, scroll: page.scrollTop };
+  }
+  // Chromium's own scroll anchoring may have kept it already, by moving the
+  // scroll: either way the scroll guard is told where the reader is now, or
+  // it puts the old number back (Agents at -308)
+  function keepShelf(was) {
+    const s = was && body.querySelector(`:scope > .pm-sec[data-kind="${was.kind}"]`);
+    if (!s) return;
+    const by = s.getBoundingClientRect().top - was.at;
+    if (Math.abs(by) >= 1) page.scrollTop += by;
+    shelfKept = true;
+    if (Math.abs(page.scrollTop - was.scroll) >= 1) window.arrived?.(page);
   }
 
   function drawBody() {
@@ -1072,7 +1178,9 @@
         out.push(regBox = regBox || el("div", "pm-registry"));
         import("./registry.js").then(() => pmRegistry(regBox, mine, askNPM), statusTErr);
       }
+      const at = shelfInSight();
       replaceKeeping(body, out);
+      keepShelf(at);
       vg?.now();
       if (agentsFor && body.querySelector(".pm-agents")) {
         // after the view is put back where the reader was, as showing it
@@ -1144,11 +1252,14 @@
       if (!s || busy.size || !await replaceOK(s, true)) return;
       act("+", "add", { spec: s }, () => status(t("{name} is installed", { name: s }), "ok"));
     };
-    box.append(spec);
+    // the field and what acts on it wrap as one: when the row is too narrow
+    // (a phone's 44px controls, gandli on X) the label goes above them,
+    // never Install alone onto a row of its own
+    const row = box.appendChild(el("span", "pm-mrow", spec));
     // a folder is picked, not typed, where magpie can show the system's
     // picker (`magpie web` can't, and the market says so)
-    if (mine?.picker) box.append(browse(spec, go));
-    box.append(go);
+    if (mine?.picker) row.append(browse(spec, go));
+    row.append(go);
     return box;
   }
 
@@ -1231,6 +1342,8 @@
       up.onclick = () => act("*", "update", {}, () => status(t("Plugins updated"), "ok"));
       bar.append(up);
       body.append(bar);
+      const ns = outdated.filter((e) => onNPM(e.spec)).map((e) => name(e.spec));
+      if (ns.length) cload().then(() => window.pmChanges?.ask(ns)).then((f) => f && drawBody());
     }
     // narrowed by Discover's kinds and origins (plugininstalled.js), the
     // list drawn whole until that has come
@@ -1390,6 +1503,7 @@
     if (e.panels?.length && !ask) who.append(panelsLine(e.panels, e.panelReads));
     if (e.actions?.length && !ask) who.append(actionsLine(e.actions));
     if ((mw || e.isGateway || ownOpts) && !e.off && !ask && editing?.pkg === pkg) who.append(optionsEditor(e));
+    if (!ask && onNPM(e.spec) && e.latest && newer(e.latest, e.version)) who.append(window.pmChanges?.fold(pkg, e.version, e.latest, newer) || "");
     // the plugin's own picture (package.json's magpie.icon) before its
     // first provider's, which a plugin of several gives each its own (#1775)
     r.append(logo(l?.icon || l?.npm?.icon || e.icon || subs[0]?.icon || ag?.icon, false, e.middlewareOnly ? "mw" : e.isAgent && !e.isMiddleware && !e.providers.length ? "ag" : e.inMagpieOnly && (e.page || e.panels?.length) && !e.isAgent && !e.isMiddleware ? "pg" : toolsOnly && !e.page && !mw && !ag ? "tl" : ""), who);
@@ -1470,7 +1584,7 @@
     };
     val.append(onoff, rm);
     r.append(val);
-    r.onclick = (ev) => { if (!ev.target.closest("button, .pm-opts")) detail(l || (isGit(e.spec) ? { package: e.spec, name: shownName(e), icon: e.icon, npm: { version: e.version, repository: gitWeb(e.spec) } } : { package: pkg, name: shownName(e), icon: e.icon, npm: { version: e.latest } })); };
+    r.onclick = (ev) => { if (!ev.target.closest("button, .pm-opts, .pm-chgs")) detail(l || (isGit(e.spec) ? { package: e.spec, name: shownName(e), icon: e.icon, npm: { version: e.version, repository: gitWeb(e.spec) } } : { package: pkg, name: shownName(e), icon: e.icon, npm: { version: e.latest } })); };
     return r;
   }
 
@@ -1633,13 +1747,20 @@
     const d = el("div", "sub pm-mw pm-page");
     const reads = (p.reads || []).map((r) => t(READS[r] || r));
     const page = p.replaces && t(PAGES[p.replaces] || p.replaces);
-    d.textContent = d.title = page
+    // hooks and a page's service run outside its sandbox: what they can
+    // read is said on the same line, whatever the page's reads (#4187)
+    const hosted = p.hooks || p.service;
+    const base = page
       ? reads.length
         ? t("Takes the place of the {page} page, and can read {reads}", { page, reads: reads.join(t(", ")) })
-        : t("Takes the place of the {page} page, and reads nothing of magpie's", { page })
+        : hosted ? t("Takes the place of the {page} page", { page }) : t("Takes the place of the {page} page, and reads nothing of magpie's", { page })
       : reads.length
         ? t("Adds a page to the sidebar, which can read {reads}", { reads: reads.join(t(", ")) })
-        : t("Adds a page to the sidebar, which reads nothing of magpie's");
+        : t(hosted ? "Adds a page to the sidebar" : "Adds a page to the sidebar, which reads nothing of magpie's");
+    const access = hosted && t(p.hooks && p.service ? "runs hooks and a local service that can read local files, including your agents' sessions"
+      : p.hooks ? "runs hooks that can read local files, including your agents' sessions" : "runs a local service that can read local files, including your agents' sessions");
+    if (hosted) d.classList.add("wraps");
+    d.textContent = d.title = access ? t("{page}; {access}", { page: base, access }) : base;
     return d;
   }
 
@@ -1893,11 +2014,14 @@
     const pageKey = l.package + "\n" + (document.documentElement.lang || "en");
     const had = pages.get(pageKey);
     const day = (p) => {
-      const at = l.github && !entryOf(l.package) ? l.github.pushed : p.updated;
+      // the page's own date (npm's, or a repository's release or tag, #5206)
+      // when it has one; Go's zero time "0001-…" sorts below "1"
+      const at = p.updated > "1" ? p.updated : l.github?.pushed;
       upd.textContent = at && !at.startsWith("0001") ? new Date(at).toLocaleDateString(intlLang(), { year: "numeric", month: "short", day: "numeric" }) : "—";
     };
     if (had) day(had);
     readme.append(had ? markdown(had.readme || t("No README")) : bounceLoader());
+    if (!local) { const h = el("div", "pm-hist"); main.append(h); cload().then(() => window.pmChanges?.history(l.package, h)); }
     main.append(readme);
     ed.append(main);
     const bar = el("div", "bar");

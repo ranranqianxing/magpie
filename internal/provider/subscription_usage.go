@@ -58,6 +58,13 @@ type QuotaWindow struct {
 	// day. Smart routing takes it for the window's renewal (cdredfox on X).
 	RunsOutAt *time.Time `json:"runsOutAt,omitempty"`
 	RunsOut   float64    `json:"runsOut,omitempty"`
+	// Outlasts is how much of what is left, in Unit, outlasts the
+	// window's reset: credits it counts that don't renew with it, as the
+	// extra credits in WorkBuddy's Total credits, which renews with the
+	// plan's. Routing takes only the rest as lost at the reset
+	// (Allowance.Pace, Renewal; yegetables, plugins#1731). Zero when all
+	// of it is lost there.
+	Outlasts float64 `json:"outlasts,omitempty"`
 	// Balance is how much is left of the window in Unit, when the vendor
 	// tells only that: a prepaid wallet, with no total to take a share of
 	// (SuperMagic's points, #3950). Used is then no reading (0); the GUI
@@ -89,10 +96,15 @@ type QuotaWindow struct {
 	// not known; the only models it counts, by a word in their ids
 	// ("opus"), when it doesn't count them all; and Aside when using it up
 	// doesn't stop the account — on-demand spending past the allowance,
-	// or Copilot's code completions, which no request here makes.
+	// or Copilot's code completions, which no request here makes. Aside
+	// is told in the json too: a place that shows one window for an
+	// account or a provider (the Routing page's folds and groups) shows
+	// one that stops it, as routing goes by, not WorkBuddy's plan credits
+	// used up beside its Total credits (chen on Discord: an empty bar
+	// over accounts with 72% left).
 	Span  time.Duration `json:"-"`
 	Model string        `json:"-"`
-	Aside bool          `json:"-"`
+	Aside bool          `json:"aside,omitempty"`
 	// Credits is set on each window of a ChatGPT account that holds
 	// credits (has_credits with a balance left, or unlimited): using the
 	// window up doesn't stop it, the vendor spends the credits instead
@@ -158,6 +170,10 @@ type QuotaWindow struct {
 	HeldBy string `json:"heldBy,omitempty"`
 	// matches further scopes pools whose membership isn't one model word.
 	matches func(string) bool
+	// models and notModels are the lists a plugin's window named matches
+	// by (quotaOfPlugin), so the reading is kept on disk with them
+	// (keepLast) and matches made again from them when it is read back.
+	models, notModels []string
 	// partial is set on the windows of a reading that may leave some out:
 	// a Claude account only heard of as Claude Code answered (its
 	// rate_limit_event names one window at a time), never read whole by
@@ -199,6 +215,11 @@ type SubscriptionQuota struct {
 	// account's balance with others (balance_shared.go): the name of the
 	// first of them, whose card shows it once for all
 	SharedBalance string `json:"sharedBalance,omitempty"`
+	// SamePlan is set on a ChatGPT API account's row in the account lists
+	// (LoginUsageShown) that shows the reading of the Codex account that
+	// is the same ChatGPT account: that Codex account's user, whose card
+	// a refresh reads again (samePlanReadings). Never cached.
+	SamePlan string `json:"samePlan,omitempty"`
 	// Until is when the plan's paid time ends: it renews then when Renew
 	// is "auto", is over when "off", and either when "" (the vendor
 	// doesn't say which).
@@ -264,6 +285,11 @@ type SubscriptionQuota struct {
 	// Kind is the card's kind as another magpie is told it (CachedCards):
 	// subscription, plan or balance; "" here.
 	Kind string `json:"kind,omitempty"`
+	// Actions are the buttons a plugin's card names (auth.usage's
+	// actions), each run by the plugin on the user's click
+	// (RunPluginAction); never kept for a stand-in, nor told to another
+	// magpie.
+	Actions []plugin.UsageAction `json:"actions,omitempty"`
 	// From is the remote magpie a card is that one's (remote_quotas.go),
 	// by its name here; "" for this computer's own.
 	From string `json:"from,omitempty"`
@@ -293,7 +319,8 @@ type SubscriptionQuota struct {
 	// holds the key to, beside the windows that show it.
 	GatewayKey *GatewayKeyLimit `json:"gatewayKey,omitempty"`
 	// Routing is, on a card told another magpie (RemoteCardsPath), what
-	// each window's json leaves out for routing (Span, Model, Aside), in
+	// routing reads of each window that its json leaves out (Span, Model)
+	// or an older magpie's did (Aside), in
 	// the windows' order: that magpie weighs its Remote magpie by the card
 	// (RemoteAllowance, #6708). Set only as cards are told; nil elsewhere.
 	Routing []lastWindow `json:"routing,omitempty"`
@@ -616,7 +643,9 @@ func fetchSubscriptionUsage(ctx context.Context) []SubscriptionQuota {
 				fetches = append(fetches, perLogin(via("codex"), ls, accountCard("codex"))...)
 			} else {
 				dir := appdir.CodexHomeIn(home)
-				fetches = append(fetches, withUser(ctx, p.Account.User, func() SubscriptionQuota { return codexSubscriptionUsage(viaLogin("codex", p.Account.User), dir) }))
+				fetches = append(fetches, withUser(ctx, p.Account.User, func() SubscriptionQuota {
+					return codexSubscriptionUsage(viaLogin("codex", p.Account.User), dir, p.Account.User)
+				}))
 			}
 		}
 		// Every Copilot account magpie knows, the editors' or the CLI's own
@@ -1169,8 +1198,10 @@ func claudeScopeModel(name string) string {
 	return strings.NewReplacer(" ", "-", ".", "-").Replace(strings.ToLower(name))
 }
 
-func codexSubscriptionUsage(ctx context.Context, dir string) SubscriptionQuota {
-	q := SubscriptionQuota{Provider: "codex", Name: "Codex", Icon: "codex-color", Windows: []QuotaWindow{}}
+// codexSubscriptionUsage is the card of the Codex account user, signed in
+// in dir.
+func codexSubscriptionUsage(ctx context.Context, dir, user string) SubscriptionQuota {
+	q := SubscriptionQuota{Provider: "codex", Name: "ChatGPT", Icon: "codex-color", Windows: []QuotaWindow{}}
 	if holding(ctx) {
 		q.Error = errNotAsked.Error()
 		return q
@@ -1183,7 +1214,11 @@ func codexSubscriptionUsage(ctx context.Context, dir string) SubscriptionQuota {
 	renew := func(ctx context.Context, stale string) (string, string, error) {
 		return codexTokenRenewing(ctx, dir, stale)
 	}
-	q.Plan, q.Windows, q.Resets, q.Balance, q.Held, err = codexWindowsRenewing(ctx, token, accountID, renew)
+	var left *float64
+	q.Plan, q.Windows, q.Resets, q.Balance, left, q.Held, err = codexWindowsLeftRenewing(ctx, token, accountID, renew)
+	if err == nil {
+		noteWeekCredits(user, q.Windows, q.Resets, left, time.Now())
+	}
 	if b, _, rerr := readCodexLogin(dir, false); rerr == nil {
 		q.Until = codexUntil(b, time.Now())
 	}
@@ -1228,15 +1263,26 @@ func chatgptUntil(now time.Time, tokens ...string) *time.Time {
 // a window is used up, "" when it holds none or they are unlimited. held
 // is whether the Codex app sends nothing for the account now (codexHeld).
 func codexWindows(ctx context.Context, token, accountID string) (plan string, out []QuotaWindow, resets *ResetCredits, credits string, held bool, err error) {
+	plan, out, resets, credits, _, held, err = codexWindowsLeft(ctx, token, accountID)
+	return
+}
+
+// codexWindowsLeft is codexWindows with the credits left as the backend
+// said them, in full (nil when not said, or unlimited): credits words
+// them rounded, too coarse to tell a few spent (noteWeekCredits).
+func codexWindowsLeft(ctx context.Context, token, accountID string) (plan string, out []QuotaWindow, resets *ResetCredits, credits string, left *float64, held bool, err error) {
 	var data codexUsage
 	base := strings.TrimSuffix(CodexBase, "/codex")
 	out = []QuotaWindow{}
 	if err = accountJSON(ctx, base+"/wham/usage", token, codexAccountHeaders(accountID), &data); err != nil {
-		return "", out, nil, "", false, codexUsageWords(err)
+		return "", out, nil, "", nil, false, codexUsageWords(err)
 	}
 	if c := data.Credits; c != nil && c.Has && !c.Unlimited {
-		if n, perr := strconv.ParseFloat(strings.TrimSpace(c.Balance), 64); perr == nil && n > 0 {
-			credits = fmt.Sprintf("%s credits", compactNumber(math.Round(n*100)/100))
+		if n, perr := strconv.ParseFloat(strings.TrimSpace(c.Balance), 64); perr == nil && !math.IsNaN(n) && !math.IsInf(n, 0) {
+			left = &n
+			if n > 0 {
+				credits = fmt.Sprintf("%s credits", compactNumber(math.Round(n*100)/100))
+			}
 		}
 	}
 	if data.Resets != nil {
@@ -1253,7 +1299,10 @@ func codexWindows(ctx context.Context, token, accountID string) (plan string, ou
 			out[i].Credits = true
 		}
 	}
-	return data.PlanType, out, resets, credits, codexHeld(data), nil
+	if resets != nil {
+		resets.WeekEnds = weekUsedUp(out, time.Now())
+	}
+	return data.PlanType, out, resets, credits, left, codexHeld(data), nil
 }
 
 // codexGoesOnCredits reports whether the ChatGPT account goes on past its
@@ -1414,6 +1463,12 @@ func copilotSubscriptionUsage(ctx context.Context, githubToken, host string) Sub
 		Reset     string                      `json:"quota_reset_date_utc"`
 		ResetDay  string                      `json:"quota_reset_date"`
 	}
+	if err := copilotHeld(githubToken); err != nil {
+		// GitHub turned the account away under its terms: not asked
+		// again till the hold ends (copilot_tos.go)
+		q.Error = err.Error()
+		return q
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, copilotUserURL(host), nil)
 	if err == nil {
 		req.Header.Set("Authorization", "token "+githubToken)
@@ -1426,7 +1481,9 @@ func copilotSubscriptionUsage(ctx context.Context, githubToken, host string) Sub
 		if err == nil {
 			defer res.Body.Close()
 			b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-			if res.StatusCode < 200 || res.StatusCode >= 300 {
+			if copilotToSRefused(res.StatusCode, b) {
+				err = copilotToSHeld(githubToken, res.Header, res.Status, b)
+			} else if res.StatusCode < 200 || res.StatusCode >= 300 {
 				err = &accountStatusError{status: res.StatusCode}
 			} else {
 				err = json.Unmarshal(b, &data)

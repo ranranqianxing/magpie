@@ -99,6 +99,9 @@ type host struct {
 	niri      omarchy.NiriPanel
 	niriWatch sync.Once
 	iconX     atomic.Pointer[int]
+	// and Umbriel the same way (#7881)
+	umbriel      omarchy.UmbrielPanel
+	umbrielWatch sync.Once
 
 	// closing is set while a full-screen main window, closed, leaves full
 	// screen; it is hidden once it has
@@ -117,6 +120,12 @@ type host struct {
 	// windows made again whose page hasn't come yet, shown by whenLoaded's
 	// fn; on the main thread
 	loading map[*application.WebviewWindow]bool
+	// in-flight window creation guards against Windows WebView2 Embed's
+	// nested message pump re-entering openMain / panelWin / OpenRemote; on
+	// the main thread
+	mainMake    pendingMain
+	makingPanel bool
+	remoteMake  pendingRemote
 	// the main window placed as it was last left (placeMain), and so shown
 	placed atomic.Pointer[application.WebviewWindow]
 
@@ -151,7 +160,11 @@ func (h *host) MainShown() bool { return application.InvokeSyncWithResult(h.main
 
 // Import opens the window on an import link, for the user to confirm.
 func (h *host) Import(link string) {
-	if view, ok := pluginView(link, time.Now()); ok {
+	view, ok := groupView(link, time.Now())
+	if !ok {
+		view, ok = pluginView(link, time.Now())
+	}
+	if ok {
 		if view != "" {
 			h.whenReady(func() { h.ShowMain(view) })
 		}
@@ -205,7 +218,7 @@ func (h *host) ChooseFolder(title string) (string, error) {
 }
 
 // panelTitle names the panel for Hyprland's rule, which places it, and
-// for niri, which finds it by it (the main window is "magpie")
+// for niri and Umbriel, which find it by it (the main window is "magpie")
 const panelTitle = "magpie panel"
 
 // FitPanel grows or shrinks the panel to its content and keeps it anchored
@@ -452,6 +465,7 @@ func Run(version string, showMain bool, link string) error {
 		// so do the threads.
 		OnShutdown: func() {
 			unhookNoActivate()
+			stopEfficiencyMode()
 			stopServing()
 			proc.EndProbes()
 			if handedOver.Load() {
@@ -633,10 +647,6 @@ func Run(version string, showMain bool, link string) error {
 		// one has handed the gateway to the new version (#4938)
 		library.KeepLinked(backendCtx, 30*time.Second)
 	}()
-	// conversations read into memory, when switched on (Memory tab)
-	go keepDistilling(backendCtx)
-	// memories read for search by meaning, when switched on
-	go keepEmbedding(backendCtx)
 
 	// before the item is made, which starts as hidden as AppKit kept it
 	hiddenAtStart := bringTrayBack()
@@ -710,7 +720,7 @@ func Run(version string, showMain bool, link string) error {
 	}
 	// the quick panel by the icon, or the main window if the user would
 	// rather (Settings → Click the tray icon to)
-	h.tray.OnClick(func() {
+	click := func() {
 		if double.swallow(time.Now()) {
 			return
 		}
@@ -731,7 +741,26 @@ func Run(version string, showMain bool, link string) error {
 			h.iconX.Store(&x)
 		}
 		h.togglePanel()
-	})
+	}
+	h.tray.OnClick(click)
+	// a right click opens the menu, as Wails does by default; but on macOS
+	// 27 a left click reaches the app with no event of its own, and Wails
+	// took it for a right one, and opened the menu, while the app's last
+	// event was a right mouse-down (traySecondary; yingxianyu on X: every
+	// click showed the menu). Each is logged with what it read.
+	if runtime.GOOS == "darwin" {
+		trayWatchRight()
+		h.tray.OnRightClick(func() {
+			right, read := traySecondary()
+			if right {
+				log.Printf("tray: right click, the menu (%s)", read)
+				h.tray.OpenMenu()
+				return
+			}
+			log.Printf("tray: a click Wails took for a right one is a left one, the panel (%s)", read)
+			click()
+		})
+	}
 
 	// Wails shows a Windows webview 3s after Show whether or not WebView2
 	// has made its controller yet, and a slow first start then crashes on
@@ -740,6 +769,7 @@ func Run(version string, showMain bool, link string) error {
 	if runtime.GOOS == "windows" {
 		h.main.OnWindowEvent(events.Windows.WebViewNavigationCompleted, func(*application.WindowEvent) { markReady() })
 		h.mendOnWake()
+		h.startEfficiencyMode()
 	} else {
 		h.app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
 			if runtime.GOOS != "darwin" {
@@ -809,6 +839,7 @@ func Run(version string, showMain bool, link string) error {
 		startAppPage(h, gw)
 	}
 	defer unhookNoActivate()
+	defer stopEfficiencyMode()
 	return h.app.Run()
 }
 
@@ -1014,12 +1045,15 @@ func (h *host) setTrayInBar(inBar bool) {
 func (h *host) togglePanel() { application.InvokeSync(h.togglePanelNow) }
 
 func (h *host) togglePanelNow() {
-	if h.loading[h.panel] {
-		return // made again, it is shown once its page has come
+	if h.makingPanel || h.loading[h.panel] {
+		return // being made or loaded, it is shown once its page has come
 	}
 	if _, again := h.panelWin(); again {
 		// made again, with its page to come: shown once it can be
 		h.whenLoaded(h.panel, h.togglePanel)
+		return
+	}
+	if h.panel == nil {
 		return
 	}
 	if omarchy.Hyprland() {
@@ -1029,11 +1063,17 @@ func (h *host) togglePanelNow() {
 		}
 		h.placePanel()
 	}
-	// niri places it as it opens (see omarchy.NiriPanel), by the click
-	// that opened it, if a click did
-	if x := h.iconX.Swap(nil); omarchy.Niri() && !h.panel.IsVisible() {
-		h.niriWatch.Do(func() { go h.niri.Watch(panelTitle) })
-		h.niri.Opening(x)
+	// niri and Umbriel place it as it opens (see omarchy.NiriPanel and
+	// omarchy.UmbrielPanel), by the click that opened it, if a click did
+	if x := h.iconX.Swap(nil); (omarchy.Niri() || omarchy.Umbriel()) && !h.panel.IsVisible() {
+		switch {
+		case omarchy.Niri():
+			h.niriWatch.Do(func() { go h.niri.Watch(panelTitle) })
+			h.niri.Opening(x)
+		case omarchy.Umbriel():
+			h.umbrielWatch.Do(func() { go h.umbriel.Watch(panelTitle) })
+			h.umbriel.Opening(x)
+		}
 	}
 	if runtime.GOOS == "darwin" {
 		// Wails' ToggleWindow goes by IsVisible, which on the Mac is the

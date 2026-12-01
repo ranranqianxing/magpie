@@ -6,6 +6,7 @@
 package library
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
@@ -114,6 +115,11 @@ type Library struct {
 	// install, or set aside after a check. A check offers only the others
 	// as new (skillnew.go).
 	SeenSkills map[string][]string `json:"seenSkills,omitempty"`
+	// FoundLeft are the skills found in the agents that the user left
+	// where they are when the page offered to take them over: not offered
+	// as new again (skill_takeover.go). This computer's own: Collect
+	// doesn't carry it
+	FoundLeft []string `json:"foundLeft,omitempty"`
 	// kept is where a change put what it kept aside before the sync, for
 	// the sync to keep the agents' files beside it
 	kept *backups
@@ -129,6 +135,9 @@ type Library struct {
 	// stored are the skills this sync made sure of in a WSL distro's
 	// store, by path (storeSkill), with what went wrong
 	stored map[string]error
+	// olds are the old copies of skills found in each folder this
+	// change looked in, by skill (skills_old.go)
+	olds map[string]map[string][]string
 }
 
 // Instructions are one shared text, and for each agent whether it gets it
@@ -160,13 +169,22 @@ type Applied struct {
 	Instructions bool     `json:"instructions,omitempty"`
 	InstrHash    string   `json:"instrHash,omitempty"` // of the part last written
 	MCP          []string `json:"mcp,omitempty"`
-	Skills       []string `json:"skills,omitempty"`
+	// Managed are the servers magpie put in Claude Desktop's profile's
+	// managedMcpServers (desktop_managed.go): an entry by another name
+	// there is the user's
+	Managed []string `json:"managed,omitempty"`
+	Skills  []string `json:"skills,omitempty"`
 	// ToolsOff are, for each server, the tools magpie put in the list its
 	// entry has of those the agent leaves out; ToolRules the rules beside
 	// the servers magpie added to leave tools out (Claude Code's deny
 	// rules, OpenCode's tools keys). Neither holds one the user had.
 	ToolsOff  map[string][]string `json:"toolsOff,omitempty"`
 	ToolRules []string            `json:"toolRules,omitempty"`
+	// ArtifactOwn: the user took magpie's deny of Claude Code's own
+	// Artifact out of its settings.json while Magpie Artifacts was given
+	// to it. The tool is theirs, and no Sync writes the deny again until
+	// the server is no longer ticked for the agent (artifacts.go).
+	ArtifactOwn bool `json:"artifactOwn,omitempty"`
 	// Hooks are the entries magpie wrote into the agent's hooks, each
 	// exactly as written: one changed since is the user's (hooks.go)
 	Hooks []HookEntry `json:"hooks,omitempty"`
@@ -186,6 +204,10 @@ type Applied struct {
 	// entry (Codex's startup_timeout_sec): one there other than this is
 	// the user's
 	Startup map[string]float64 `json:"startup,omitempty"`
+	// Calls is, for each server, the tool timeout magpie wrote in its
+	// entry, in the entry's unit (callKeys): one there other than this is
+	// the user's
+	Calls map[string]float64 `json:"calls,omitempty"`
 	// Picked are the skills magpie picked in the agent's own list of
 	// those it uses (LiveAgent's skills-settings.json, liveagent.go): one
 	// the user unpicked since stays unpicked
@@ -193,6 +215,10 @@ type Applied struct {
 	// Router: magpie put the skill router's entry, magpie-skills, in the
 	// agent's skills folder
 	Router bool `json:"router,omitempty"`
+	// RouterUnnamed is how many of the skills the router lists its
+	// description had no room to name (routerDesc): the agent finds them
+	// only in its SKILL.md
+	RouterUnnamed int `json:"routerUnnamed,omitempty"`
 	// RouterRules are the rules magpie put in Claude Code's
 	// permissions.allow so it reads a listed skill without asking.
 	RouterRules []string `json:"routerRules,omitempty"`
@@ -206,12 +232,16 @@ type Applied struct {
 // the library's to give it — makes no record, and a save drops the entry
 // it looked at the agent through (#4247).
 func (a *Applied) empty() bool {
-	return !a.Instructions && a.InstrHash == "" && len(a.MCP) == 0 && len(a.Skills) == 0 &&
-		len(a.ToolsOff) == 0 && len(a.ToolRules) == 0 && len(a.Hooks) == 0 && len(a.Env) == 0 &&
-		len(a.Subagents) == 0 && len(a.Commands) == 0 && len(a.Rules) == 0 && len(a.Startup) == 0 && len(a.Picked) == 0 && !a.Router && len(a.RouterRules) == 0 && len(a.RouterCommands) == 0
+	return !a.Instructions && a.InstrHash == "" && len(a.MCP) == 0 && len(a.Managed) == 0 && len(a.Skills) == 0 &&
+		len(a.ToolsOff) == 0 && len(a.ToolRules) == 0 && !a.ArtifactOwn && len(a.Hooks) == 0 && len(a.Env) == 0 &&
+		len(a.Subagents) == 0 && len(a.Commands) == 0 && len(a.Rules) == 0 && len(a.Startup) == 0 && len(a.Calls) == 0 && len(a.Picked) == 0 && !a.Router && len(a.RouterRules) == 0 && len(a.RouterCommands) == 0
 }
 
 var mu lock // one change at a time, from the page or the CLI's process
+
+// savedMu guards only the saved bytes, so the gateway can read them while
+// a sync holds mu to write an agent's files, including slow WSL folders
+var savedMu sync.RWMutex
 
 // lock is a mutex that counts the times it was taken, for Sync to tell
 // whether anything held it between two of its steps.
@@ -230,9 +260,11 @@ func Dir() string { return filepath.Join(settings.Dir(), "library") }
 
 func path() string { return filepath.Join(settings.Dir(), "library.json") }
 
-func load() (*Library, error) {
+func readSaved() (*Library, error) {
 	l := &Library{}
+	savedMu.RLock()
 	b, err := edit.Read(path())
+	savedMu.RUnlock()
 	if err != nil {
 		return nil, err
 	}
@@ -241,6 +273,14 @@ func load() (*Library, error) {
 			return nil, fmt.Errorf("%s: %w", path(), err)
 		}
 	}
+	return l, nil
+}
+
+func load() (*Library, error) {
+	l, err := readSaved()
+	if err != nil {
+		return nil, err
+	}
 	if l.Applied == nil {
 		l.Applied = map[string]*Applied{}
 	}
@@ -248,6 +288,8 @@ func load() (*Library, error) {
 	l.carryTwin()      // Claude Magpie keeps what it was given as Claude Desktop (desktop_twin.go)
 	l.healPluginRefs() // a plugin's parts that still name its variables (plugin_env.go)
 	l.strayPiBack()    // a project's Pi sources v0.1.4702 read as "package" and "extension" (project_shapes.go)
+	l.leaveUsersOut()  // a token typed as an address's user name (skill_from.go, #8178)
+	l.liftModels()     // a subagent's model its front matter named (subagent_import.go)
 	return l, nil
 }
 
@@ -303,6 +345,7 @@ func (l *Library) save() error {
 	}
 	sort.Slice(l.Away, func(i, j int) bool { return l.Away[i].Name < l.Away[j].Name })
 	l.Instructions.Agents = orNone(l.Instructions.Agents)
+	l.leaveUsersOut()
 	b, err := json.MarshalIndent(l, "", "  ")
 	if err != nil {
 		return err
@@ -310,6 +353,8 @@ func (l *Library) save() error {
 	if err := l.reshapedCopy(); err != nil {
 		return fmt.Errorf("keeping %s before writing it in magpie's shape: %w", path(), err)
 	}
+	savedMu.Lock()
+	defer savedMu.Unlock()
 	return edit.WriteAtomic(path(), append(b, '\n'))
 }
 
@@ -394,14 +439,29 @@ func set(list []string, id string, on bool) []string {
 // changed into the agents. The processes of a server taken out are ended
 // after, with the lock let go (mcp_reap.go).
 func change(f func(l *Library) error) (*Result, error) {
-	res, err := changeLocked(f)
+	return changeAs(f, false)
+}
+
+// changeMCP is change for one to the MCP servers alone (their agents,
+// settings, tools), which writes only the agents' MCP files: the servers'
+// entries, the router's, the tool rules beside them, and the projects'.
+// A whole sync went through every agent's skills too, copies hashed and
+// all, and on Windows ticking Magpie Artifacts on ~30 agents said Saving…
+// for about a minute (zysicyj on X). Should f, or what change does after
+// it, have changed anything else, every agent is written as change does.
+func changeMCP(f func(l *Library) error) (*Result, error) {
+	return changeAs(f, true)
+}
+
+func changeAs(f func(l *Library) error, mcp bool) (*Result, error) {
+	res, err := changeLocked(f, mcp)
 	if res != nil && len(res.dropped) > 0 {
 		ending(res.dropped)
 	}
 	return res, err
 }
 
-func changeLocked(f func(l *Library) error) (*Result, error) {
+func changeLocked(f func(l *Library) error, mcp bool) (*Result, error) {
 	mu.Lock()
 	defer mu.Unlock()
 	l, err := load()
@@ -410,6 +470,10 @@ func changeLocked(f func(l *Library) error) (*Result, error) {
 	}
 	// what a subagent's file says first, for f to change that
 	l.followSubagentFiles()
+	var was []byte
+	if mcp {
+		was = l.beyondMCP()
+	}
 	if err := f(l); err != nil {
 		return nil, err
 	}
@@ -419,6 +483,42 @@ func changeLocked(f func(l *Library) error) (*Result, error) {
 	if err := l.save(); err != nil {
 		return nil, err
 	}
-	res := l.sync()
+	pruneServerIcons(l) // a server's own icon it no longer has (server_icon.go)
+	var res *Result
+	if mcp && was != nil && bytes.Equal(was, l.beyondMCP()) {
+		res = l.syncMCPOnly()
+	} else {
+		res = l.sync()
+	}
 	return res, l.save()
+}
+
+// beyondMCP is the library but for its MCP servers and what goes with
+// them, as saved: a change to the servers alone leaves it as it was. Nil
+// when it can't be told.
+func (l *Library) beyondMCP() []byte {
+	c := *l
+	c.MCP, c.Away, c.Projects, c.Applied, c.Icons = nil, nil, nil, nil, nil
+	c.MCPHub, c.BridgesOn, c.BridgesOffered, c.PluginsOffered = false, nil, nil, nil
+	c.ArtifactsOffered, c.ArtifactsWithdrawn = false, false
+	b, err := json.Marshal(&c)
+	if err != nil {
+		return nil
+	}
+	// a subagent's file names the servers it uses that the library has
+	// and that are on (renderSubagent): one removed, renamed or turned
+	// off changes the file, which the whole sync writes
+	for _, s := range l.Subagents {
+		for _, n := range s.MCP {
+			if x := l.server(n); x != nil && !x.Hidden {
+				b = append(b, "\x00"+s.Name+"\x00"+n...)
+			}
+		}
+		// and its tools by the names Claude Code sees (subagent_tools.go),
+		// which a server put in the hub or kept direct changes
+		for _, n := range l.subagentToolNames(append(slices.Clone(s.Tools), s.Disallowed...)) {
+			b = append(b, "\x00"+s.Name+"\x01"+n...)
+		}
+	}
+	return b
 }

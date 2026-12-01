@@ -21,15 +21,18 @@ const agent = (id, name, more = {}) => ({ id, name, icon: "", skills: `${HOME}/.
 const LONG = "审阅改动过的代码，只报告真正的 bug：逻辑错误、边界条件、并发问题和资源泄漏；不评论代码风格，也不提出与本次改动无关的重构建议。改完代码后使用。";
 const sa = (name, description, prompt, skills, mcp, agents) => ({ name, description, prompt, skills, mcp, agents });
 const WSL = "claude@wsl:Ubuntu";
+// an agent in WSL whose ~/.claude is a link magpie couldn't follow: the one
+// a subagent can't be given to there (subagentSpecOf)
+const UNREACHED = "~/.claude in WSL Ubuntu is a link magpie couldn't follow (readlink -f there failed), so nothing is written through it; check where it points from a shell there";
 const SUB_AGENTS = [
   { id: "claude", dir: `${HOME}/.claude/agents`, skills: true, mcp: true, effort: true },
   { id: "codex", dir: `${HOME}/.codex/agents`, model: true, effort: true },
   { id: "cursor", dir: `${HOME}/.cursor/agents` },
   { id: "droid", dir: `${HOME}/.factory/droids`, mcp: true },
   { id: "opencode", dir: `${HOME}/.config/opencode/agents` },
-  { id: WSL, wsl: true, no: "magpie gives no subagents to an agent in WSL yet" },
+  { id: WSL, wsl: true, no: UNREACHED },
 ];
-const MODELS = [{ id: "openai/gpt-6-sol", name: "GPT-6 Sol", note: "OpenAI", efforts: ["low", "medium", "high"] }, { id: "group/review", name: "review", group: true }];
+const MODELS = [{ id: "openai/gpt-6-sol", name: "GPT-6 Sol", note: "OpenAI", provider: "openai", providerName: "OpenAI", efforts: ["low", "medium", "high"] }, { id: "group/review", name: "review", group: true }];
 const lib = (subagents, held = "") => ({
   dir: `${HOME}/.magpie/library`, backups: `${HOME}/.magpie/backups`, home: HOME,
   agents: [agent("claude", "Claude Code"), agent("codex", "Codex"), agent("cursor", "Cursor"), agent("droid", "Droid"), agent("opencode", "OpenCode"), agent(WSL, "Claude Code (Ubuntu)")],
@@ -166,9 +169,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
         // on a model Codex runs at low to high, max: Codex won't start it
         await ed.locator(".lib-subagentmodel").click();
-        await menu.waitFor();
-        await menu.locator(".pm-item", { hasText: "GPT-6 Sol" }).click();
-        await menu.waitFor({ state: "detached" });
+        const mpop = page.locator("#pop.model-picker:not([hidden])");
+        await mpop.waitFor();
+        await mpop.locator("#list li[data-i]", { hasText: "GPT-6 Sol" }).click();
+        await mpop.waitFor({ state: "hidden" });
         await pick.click();
         await menu.waitFor();
         await menu.locator(".pm-item").nth(5).click();

@@ -18,18 +18,32 @@ import (
 
 // AccountServes says whether the account or key ref (a signed-in
 // account's name, a key's KeyID) is let serve model: true when it has no
-// list of its own, and for a model Codex calls by itself that no list can
-// hold (codexOwnHidden).
+// list of its own, and for a model no list can hold: one Codex calls by
+// itself (codexOwnHidden), or the vendor's own decision model beside its
+// chat models (decisionUnlisted).
 //
 // A model the user lists by an id of theirs (SetModelID) is in the list
 // by that id, or by the vendor's own one a list kept from before has.
 func (p Provider) AccountServes(ref, model string) bool {
 	ms, ok := p.AccountModels[accountKey(ref)]
-	if !ok || len(ms) == 0 || slices.Contains(ms, model) || codexOwnHidden(p, model) {
+	if !ok || len(ms) == 0 || slices.Contains(ms, model) || codexOwnHidden(p, model) || p.decisionUnlisted(model) {
 		return true
 	}
 	own := p.OwnModelID(model)
 	return own != model && slices.Contains(ms, own)
+}
+
+// decisionUnlisted says model is the decision model a vendor serves on
+// the same key beside its chat models (Google's gemini-decision-1,
+// Bailian's and Ark's, vendorDecision) that holds no conversation. A
+// key's own list is picked from the chat models, which never name it
+// (Google lists it for createDecision alone, and magpie keeps the
+// generateContent ones), so a list of any key's barred it on every key:
+// google/gemini-decision-1 was a 403 telling the user to add it to a
+// key's models, which no editor could (bunnybit0121 on X, #7788).
+func (p Provider) decisionUnlisted(model string) bool {
+	m, ok := vendorDecision(p.Decide)
+	return ok && model == m.ID && p.bailianApart() && p.OnlyDecides(model)
 }
 
 // codexOwnHidden says model is one a Codex account serves that its list
@@ -166,9 +180,11 @@ func (a AccountRef) Shown(p Provider) string {
 
 // accountRef is the account or key of p that ref names: a signed-in
 // account by its name, else by the name the user gave it when that is one
-// account's and no other's email (AccountByName; #4532), a key by its
-// KeyID or its name, in any case. An account's own name goes first: the
-// GUI passes it, and a name given to another account never takes it.
+// account's and no other's email (AccountByName; #4532), else by its
+// stable id (AccountIDs, which the CLI lists beside a plugin's accounts:
+// "API key …57c6" is hard to type; #8143), a key by its KeyID or its
+// name, in any case. An account's own name goes first: the GUI passes it,
+// and a name given to another account never takes it.
 func (p Provider) accountRef(ref string) (string, bool) {
 	ref = strings.TrimSpace(ref)
 	for _, r := range p.AccountRefs() {
@@ -179,6 +195,11 @@ func (p Provider) accountRef(ref string) (string, bool) {
 	if p.Account != nil {
 		if u, err := AccountByName(p.ID, p.AccountRefs(), ref); err == nil && u != "" {
 			return u, true
+		}
+		for _, a := range p.AccountIDs() {
+			if strings.EqualFold(a.ID, ref) {
+				return a.User, true
+			}
 		}
 	}
 	if p.Account == nil {
@@ -258,10 +279,10 @@ func SetModels(id string, models []string) error {
 		return err
 	}
 	ms := normalModels(models)
-	if slices.Equal(ms, normalModels(p.Models)) && !p.ServesNone() && !p.BestInFamily {
+	if slices.Equal(ms, normalModels(p.Models)) && !p.ServesNone() && !p.BestInFamily && !p.FreeOnly {
 		return nil
 	}
-	p.Models, p.NoModels, p.BestInFamily = ms, false, false
+	p.Models, p.NoModels, p.BestInFamily, p.FreeOnly = ms, false, false, false
 	return Save(*p)
 }
 

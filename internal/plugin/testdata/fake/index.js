@@ -68,7 +68,7 @@ async function loopbackSignIn(inputs) {
   }
 }
 
-export const FakePlugin = async ({ client }) => ({
+export const FakePlugin = async ({ client, magpie }) => ({
   config: async (cfg) => {
     cfg.provider = cfg.provider ?? {}
     cfg.provider[ID] = {
@@ -82,8 +82,36 @@ export const FakePlugin = async ({ client }) => ({
       models: {
         "fake-1": { name: "Fake One", limit: { context: 1000, output: 100 } },
         "fake-claude": { name: "Fake Claude", provider: { npm: "@ai-sdk/anthropic" }, modalities: { input: ["text", "image"], output: ["text"] }, limit: { context: 2000, output: 200 } },
-        "fake-gemini": { name: "Fake Gemini", provider: { npm: "@ai-sdk/google" }, reasoning: true, modalities: { input: ["text"], output: ["text"] }, limit: { context: 3000, output: 300 } },
+        "fake-gemini": { name: "Fake Gemini", tag: "  <b>Thinks</b>  ", provider: { npm: "@ai-sdk/google" }, reasoning: true, modalities: { input: ["text"], output: ["text"] }, limit: { context: 3000, output: 300 } },
       },
+    }
+    // $FAKE_SPLIT: a provider declared as WorkBuddy's plugin declares it,
+    // its chat at <root>/v2 and its Claude model on Messages at <root>/v1,
+    // the loader giving no base (each model's own URL says where it goes)
+    if (process.env.FAKE_SPLIT) {
+      const root = String(process.env.FAKE_BASE).replace(/\/v1$/, "")
+      cfg.provider[ID].api = root + "/v2"
+      cfg.provider[ID].models["fake-claude"].provider.api = root + "/v1"
+    }
+    // $FAKE_AGY: the provider as agy-cli 0.1.141 and later declares it
+    // (#7889): its package Anthropic's, its models on Messages, beside one
+    // image model on openai-compatible (gemini-3.1-flash-image), which
+    // gives the provider a chat address too
+    if (process.env.FAKE_AGY) {
+      const p = cfg.provider[ID]
+      p.npm = "@ai-sdk/anthropic"
+      p.models = {
+        "fake-hydrogen": { name: "Fake Hydrogen", provider: { npm: "@ai-sdk/anthropic" }, reasoning: true, limit: { context: 2000, output: 200 } },
+        "fake-image": { name: "Fake Image", provider: { npm: "@ai-sdk/openai-compatible" }, modalities: { input: ["text", "image"], output: ["image"] }, limit: { context: 0, output: 0 } },
+      }
+      if (process.env.FAKE_AGY === "google") {
+        p.npm = "@ai-sdk/google"
+        p.models["fake-hydrogen"].provider.npm = "@ai-sdk/google"
+      }
+      if (process.env.FAKE_AGY === "openai") {
+        p.npm = "@ai-sdk/openai"
+        p.models["fake-hydrogen"].provider.npm = "@ai-sdk/openai"
+      }
     }
     // $FAKE_KIRO: a Claude model named as Kiro's plugin names it, on
     // Anthropic's Messages API
@@ -92,7 +120,7 @@ export const FakePlugin = async ({ client }) => ({
     // $FAKE_FAST=1: fake-1 has a fast one, as Cursor's plugin 0.1.x lists
     // a model's -fast (=tier: see the models hook)
     if (process.env.FAKE_FAST === "1") cfg.provider[ID].models["fake-1-fast"] = { name: "Fake One Fast", limit: { context: 1000, output: 100 } }
-    if (process.env.FAKE_RESPONSES) cfg.provider[ID].models["fake-resp"] = { name: "Fake Responses", provider: { npm: "@ai-sdk/openai" }, limit: { context: 4000, output: 400 } }
+    if (process.env.FAKE_RESPONSES && !process.env.FAKE_AGY) cfg.provider[ID].models["fake-resp"] = { name: "Fake Responses", provider: { npm: "@ai-sdk/openai" }, limit: { context: 4000, output: 400 } }
     // $FAKE_ALSO: a model on chat completions whose vendor serves it on
     // Responses and Anthropic's messages too, as Open Design's amr-link
     // serves every model (plugins#888)
@@ -175,6 +203,9 @@ export const FakePlugin = async ({ client }) => ({
     // $FAKE_SEARCHES: the provider's upstream searches by itself (#2027),
     // as a plugin in front of Claude's API says
     if (process.env.FAKE_SEARCHES) cfg.provider[ID].searches = true
+    // $FAKE_DEFERRED: the provider's upstream takes Claude Code's deferred
+    // tools in place, as Anthropic's API does (#7350)
+    if (process.env.FAKE_DEFERRED) cfg.provider[ID].deferredTools = true
     // $FAKE_DECIDE: the provider serves a decision API too (#1514), asked
     // at its base /systemone through the loader's fetch: fake-clef is a
     // decision model it marks, jev-9 one magpie knows by its name.
@@ -244,7 +275,7 @@ export const FakePlugin = async ({ client }) => ({
       if (process.env.FAKE_LOAD_WAIT) await new Promise((r) => setTimeout(r, Number(process.env.FAKE_LOAD_WAIT)))
       return {
       apiKey: "dummy",
-      baseURL: process.env.FAKE_BASE,
+      baseURL: process.env.FAKE_SPLIT ? "" : process.env.FAKE_BASE,
       async fetch(url, init) {
         let a = await getAuth()
         // "r-revoked": the vendor turned the refresh away, said as Zed's says it
@@ -275,6 +306,23 @@ export const FakePlugin = async ({ client }) => ({
           await new Promise((_, no) => {
             const t = setTimeout(() => no(new Error("FakeCo's queue gave up")), 300e3)
             init.signal?.addEventListener("abort", () => (clearTimeout(t), no(init.signal.reason)))
+          })
+        }
+        // $FAKE_PIN_OFF ("<provider>/<model>"): the plugin sends the request
+        // on through magpie's gateway at $MAGPIE_ADDR, pinned to that
+        // provider's account or key turned off, as a plugin testing an
+        // account before it is turned on does (tmr11235 on X)
+        if (process.env.FAKE_PIN_OFF) {
+          const [pid] = process.env.FAKE_PIN_OFF.split("/")
+          const base = "http://" + process.env.MAGPIE_ADDR
+          const { data } = await (await fetch(base + "/v1/magpie/accounts?provider=" + pid)).json()
+          const off = data.find((a) => !a.on)
+          if (!off) return new Response(JSON.stringify({ error: { message: "FakeCo: none of " + pid + " is off" } }), { status: 404, headers: { "content-type": "application/json" } })
+          return fetch(base + "/v1/chat/completions", {
+            method: "POST",
+            signal: init.signal,
+            headers: { authorization: "Bearer magpie", "content-type": "application/json", "x-magpie-account": encodeURIComponent(off.pin) },
+            body: JSON.stringify({ ...JSON.parse(init.body), model: process.env.FAKE_PIN_OFF }),
           })
         }
         // $FAKE_H2: the request goes on node:http2 to that origin, as
@@ -316,6 +364,9 @@ export const FakePlugin = async ({ client }) => ({
       if (process.env.FAKE_WINDOWS) {
         const fs = await import("node:fs")
         const ws = JSON.parse(fs.readFileSync(process.env.FAKE_WINDOWS, "utf8"))[a.accountId]
+        // a string: why no reading was made this time, as agy-cli says
+        // it (its sign-in due to be renewed, agy still reading)
+        if (typeof ws === "string") return { windows: [], error: ws, signIn: "kept" }
         if (ws) return { plan: "Fake Pro", windows: ws, user: iam }
       }
       const full = a.accountId === "full@fake"
@@ -324,14 +375,33 @@ export const FakePlugin = async ({ client }) => ({
         user: full ? "Full@Fake.example" : iam,
         until: "2030-01-02T03:04:05Z",
         renew: "auto",
+        // $FAKE_ACTIONS: the card's own buttons (auth.action below); the
+        // host keeps the first four good ones, so a bad id, a missing
+        // label, a second "top-up" and "fifth" are dropped
+        // ($FAKE_ACTIONS_LIST: named with no auth.action to run them).
+        // Named only where the host says it shows them, as the docs tell
+        // a plugin to feature-detect (magpie.cardActions)
+        actions: magpie?.cardActions === true && (process.env.FAKE_ACTIONS || process.env.FAKE_ACTIONS_LIST)
+          ? [
+              { id: "use-reset", label: "  Use a banked reset  ", confirm: "Spends one of " + a.accountId + "'s banked resets." },
+              { id: "Bad ID!", label: "bad" },
+              { id: "top-up", label: "Top up" },
+              { id: "nolabel" },
+              { id: "top-up", label: "again" },
+              { id: "plain", label: "x".repeat(60) },
+              { id: "boom", label: "Break" },
+              { id: "fifth", label: "Fifth" },
+            ]
+          : undefined,
         resets: full ? { count: 3, byWindow: true, fiveHour: 2, weekly: 1, team: true, each: [{ window: "weekly" }, { until: "2031-01-02T00:00:00Z", window: "fiveHour" }, { until: 1924992000, window: "fiveHour" }] } : undefined,
         windows: [
           { name: "5 hours", used: full ? 100 : 25, resetsAt: born + 3600e3, span: 5 * 3600, models: ["fake-claude"] },
           // 80 of its credits are lost in two days, after it resets (#2265)
           { name: "Week", used: 10, resetsAt: Math.floor(born / 1000) + 86400, span: 7 * 86400, amount: 120, limit: 1200, unit: "credits",
             runsOutAt: Math.floor(born / 1000) + 2 * 86400, runsOut: 80 },
-          // a run-out the host can't read is not told
-          { name: "Extra", used: 250, display: "$2.50", aside: true, runsOutAt: "not a date", runsOut: "12" },
+          // a run-out the host can't read is not told; what outlasts the
+          // reset is passed on (plugins#1731)
+          { name: "Extra", used: 250, display: "$2.50", aside: true, runsOutAt: "not a date", runsOut: "12", outlasts: 7 },
         ],
       }
     },
@@ -352,6 +422,22 @@ export const FakePlugin = async ({ client }) => ({
                 { rid: "ev-2", t: since + 3000, model: "fake-2", in: "9", out: -1, cost: "1" },
               ],
             }
+          },
+        }
+      : {}),
+    // $FAKE_ACTIONS: the card's buttons pressed, each a line "<account>
+    // <id>" in that file: top-up gives the vendor's page, plain an http
+    // one (dropped), use-reset a message far past 300 characters, boom
+    // fails, and fifth, never declared, the host refuses before it runs
+    ...(process.env.FAKE_ACTIONS
+      ? {
+          action: async (getAuth, provider, { id }) => {
+            const a = await getAuth()
+            ;(await import("node:fs")).appendFileSync(process.env.FAKE_ACTIONS, (a.accountId ?? a.key ?? "") + " " + id + "\n")
+            if (id === "boom") throw new Error("FakeCo's resets are down")
+            if (id === "top-up") return { url: "https://fake.example/top-up?acct=" + encodeURIComponent(a.accountId ?? "") }
+            if (id === "plain") return { message: "opened", url: "http://fake.example/plain" }
+            return { message: "used one; " + "y".repeat(400) }
           },
         }
       : {}),
@@ -402,6 +488,7 @@ export const FakePlugin = async ({ client }) => ({
       // $FAKE_MODELS_LOG: each time the hook is asked is a line there
       if (process.env.FAKE_MODELS_LOG) (await import("node:fs")).appendFileSync(process.env.FAKE_MODELS_LOG, "asked " + (auth?.refresh ?? auth?.key ?? "-") + "\n")
       if (auth?.refresh === "r-dead" || auth?.key === "dead") throw new Error("the vendor refused the sign-in")
+      if (process.env.FAKE_AGY) return p.models
       if (auth?.refresh === "r-models-gone") throw Object.assign(new Error("the vendor refused the sign-in"), { signIn: "expired" })
       // a sign-in past its time, said in words only, as Grok's plugin says it
       if (auth?.refresh === "r-models-expired") throw new Error("FakeCo's sign-in has expired; run `fake login`")
@@ -429,6 +516,11 @@ export const FakePlugin = async ({ client }) => ({
       // WorkBuddy's picker writes them
       if (p.models["fake-claude"]) Object.assign(p.models["fake-claude"], { rate: 0.5, rateWas: 1 })
       if (p.models["fake-gemini"]) p.models["fake-gemini"].rate = "x0.03"
+      // a model's tag (m.tag): fake-claude's runs over lines, with a bidi
+      // override and a zero-width space, past 16 characters; fake-1's
+      // isn't a string; fake-gemini's is its config's
+      if (p.models["fake-claude"]) p.models["fake-claude"].tag = " Long\n\tcontext \u202ewin\u200bdow, and more "
+      if (p.models["fake-1"]) p.models["fake-1"].tag = { text: "not a string" }
       if (auth?.key === "few") return { "fake-1": p.models["fake-1"] }
       // $FAKE_ZEN: a model as opencode-zen-free 0.1.3's models hook lists
       // it, its capabilities as it gives them (#1595): audio and video in,
@@ -455,6 +547,19 @@ export const FakePlugin = async ({ client }) => ({
         p.models["gemini-2.5-flash-preview-tts"] = as("gemini-2.5-flash-preview-tts", { text: false, image: false, audio: true, video: false, pdf: false })
         p.models["gemini-2.5-flash-native-audio"] = as("gemini-2.5-flash-native-audio", { text: true, image: false, audio: true, video: false, pdf: false })
         p.models["gemini-2.5-flash-image"] = as("gemini-2.5-flash-image", { text: true, image: true, audio: false, video: false, pdf: false })
+      }
+      // $FAKE_PIPELINES: WorkBuddy's independently named speech and
+      // transcription models beside ordinary audio-capable chat models.
+      if (process.env.FAKE_PIPELINES) {
+        const audio = (id, input, output) => ({ ...p.models["fake-1"], id, name: id, api: { ...p.models["fake-1"].api, id },
+          capabilities: { ...p.models["fake-1"].capabilities, input, output } })
+        if (auth?.key === "audio-key-2") return { "workbuddy-tts-second": audio("workbuddy-tts-second", { text: true }, { audio: true }) }
+        p.models["workbuddy-tts"] = audio("workbuddy-tts", { text: true }, { audio: true })
+        p.models["workbuddy-tts-alt"] = audio("workbuddy-tts-alt", { text: true }, { text: true, audio: true })
+        p.models["workbuddy-transcribe"] = audio("workbuddy-transcribe", { audio: true }, {})
+        p.models["voice-out-chat"] = audio("voice-out-chat", { text: true, audio: true }, { text: true, audio: true })
+        p.models["voice-in-chat"] = audio("voice-in-chat", { text: true, audio: true }, { text: true })
+        if (process.env.FAKE_AUDIO_CHAT_ONLY) return { "voice-out-chat": p.models["voice-out-chat"], "voice-in-chat": p.models["voice-in-chat"] }
       }
       // $FAKE_SEARCHER: one more model, that searches the web by itself
       // when asked in plain words, marked on the list the hook gives, as

@@ -194,6 +194,21 @@ func PublishMemory(due bool) (*Result, error) {
 	if err != nil || !changed {
 		return nil, err
 	}
+	return syncPublishedMemory()
+}
+
+// SetMemoryDigestOmitWhy sets whether published memory digests omit
+// "(why: ...)" rationale suffixes (keeping each memory's Why stored) and
+// rewrites ticked agents' instructions when the digest changes (#7780).
+func SetMemoryDigestOmitWhy(omit bool) (*Result, error) {
+	changed, err := memory.SetDigestOmitWhy(omit)
+	if err != nil || !changed {
+		return nil, err
+	}
+	return syncPublishedMemory()
+}
+
+func syncPublishedMemory() (*Result, error) {
 	mu.Lock()
 	defer mu.Unlock()
 	l, err := load()
@@ -387,6 +402,13 @@ func (l *Library) syncInstructions(t *Target, all []*Target, b *backups, res *Re
 		return
 	}
 	file := string(raw)
+	if t.Identity && want != "" && own(strings.ReplaceAll(file, "\r\n", "\n")) == "" {
+		// the agent reads a file with any text in it instead of its own
+		// identity, and seeds that identity only into a missing one: magpie's
+		// part alone would take it away for good (Hermes's SOUL.md, #7551),
+		// so it waits for the agent's file, and a part there goes out
+		want = ""
+	}
 	if l.isSetFile(t.Instructions) {
 		// the agent reads the set's own file, so it has the text already:
 		// magpie writes no part into it, and takes out one written before
@@ -446,7 +468,9 @@ func (l *Library) syncInstructions(t *Target, all []*Target, b *backups, res *Re
 		return
 	}
 	if strings.TrimSpace(next) == "" && len(raw) > 0 && own(file) == "" {
-		if auto {
+		// an identity file of magpie's part alone goes whole, so the
+		// agent seeds its own identity into it again (#7551)
+		if auto && !t.Identity {
 			// an apply never takes a whole file away (#5709): what it
 			// empties it empties in place, the file staying for the
 			// agent that reads it
@@ -901,6 +925,8 @@ func KeepLinked(ctx context.Context, interval time.Duration) {
 		}
 		// what was ticked for a stopped WSL distro's agents, once it runs
 		keepWoken()
+		// Claude Desktop's remote servers, once it is on magpie's gateway
+		keepDesktopManaged()
 		// an edit made in a subagent's own file (subagent_file.go)
 		keepSubagentFiles()
 		// a git worktree made or removed beside a project follows it

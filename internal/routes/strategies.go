@@ -312,6 +312,68 @@ var turns = struct {
 	m map[string]int // pool → requests routed in turn
 }{m: map[string]int{}}
 
+// PaceDrain picks a seat as Pace does — the one with the most left per
+// hour until it renews, whose quota a reset would waste soonest — and then
+// stays on it as Drain does until it is used up, when it picks again by
+// pace (guhailin3 on X: Use before expiry moved a Codex pool from account
+// to account as their paces crossed, and Until used up took them in the
+// listed order, not the one whose week ran out first). Used up is as in
+// Drain: a window of it used up (provider.SpentShareOf), resting out of
+// quota or credit (Seat.Spent), or refused so since the pool's last
+// request (Drained, which it shares with Drain). One resting after a
+// failure or a rate limit is left too, for the next by pace: it failed,
+// and the pool doesn't come back to it until it is picked again. An
+// account not known that tells what it has left as it answers goes first
+// once, as in Pace, without being kept, so its pace is known at the next
+// pick. The one it is on goes first, the others after it in Pace's order,
+// for failover. Asking again with nothing changed gives the same order, so
+// a preview moves nothing.
+var PaceDrain = Strategy{ByUse: true, Exact: true, Order: func(pool string, seats []Seat) []int {
+	spent := func(s Seat) bool {
+		return s.Spent || !s.First && !s.Trial && s.Known && s.Used >= provider.SpentShareOf(provider.PaceDrain)
+	}
+	paced := Pace.Order(pool, seats)
+	drains.Lock()
+	defer drains.Unlock()
+	on := drains.m[pool]
+	at := slices.IndexFunc(seats, func(s Seat) bool { return s.Key != "" && s.Key == on.key })
+	if at < 0 || on.past || spent(seats[at]) || seats[at].Resting {
+		// the first by pace that can be kept: known, then one learning
+		// when every one is, then one resting, then any not used up;
+		// with every one used up it stays where it is
+		pick := -1
+		for _, ok := range []func(Seat) bool{
+			func(s Seat) bool { return !s.Learns && !s.Resting },
+			func(s Seat) bool { return !s.Resting },
+			func(Seat) bool { return true },
+		} {
+			if pick = slices.IndexFunc(paced, func(i int) bool { return !spent(seats[i]) && ok(seats[i]) }); pick >= 0 {
+				break
+			}
+		}
+		if pick >= 0 {
+			at = paced[pick]
+		} else if at < 0 {
+			at = paced[0]
+		}
+	}
+	drains.m[pool] = drainAt{key: seats[at].Key}
+	out := make([]int, 0, len(seats))
+	// one learning goes first, once, while the pool stays on its pick
+	for _, i := range paced {
+		if i != at && seats[i].Learns && !spent(seats[i]) && !seats[i].Resting && !seats[at].Learns {
+			out = append(out, i)
+		}
+	}
+	out = append(out, at)
+	for _, i := range paced {
+		if i != at && !slices.Contains(out, i) {
+			out = append(out, i)
+		}
+	}
+	return out
+}}
+
 // Rotate starts each request one further along the pool.
 var Rotate = Strategy{Order: func(pool string, seats []Seat) []int {
 	turns.Lock()
@@ -551,7 +613,37 @@ var FreeFirst = Strategy{ByFree: true, Order: func(_ string, seats []Seat) []int
 // next free one, and a paid one only once no free one has quota left.
 // Rests and failover are as for every routing.
 var FreeExpiring = Strategy{ByFree: true, ByPlan: true, Order: func(pool string, seats []Seat) []int {
-	var free, paid, spent []int
+	return freeAhead(pool, seats, Smart.Order)
+}}
+
+// FreeCheapest is FreeExpiring with the paid seats by price: the free
+// seats with quota left first, the soonest lost first, as FreeExpiring
+// orders them; then the paid ones with quota left as Cheapest orders
+// them, the cheapest at the request's time first, and of those that cost
+// the same the one whose quota is lost soonest first (Expires, to the
+// hour, one that tells none after), then in their listed order; the used
+// up last (aaron0x10 on X: free quota by expiry, then cheapest first,
+// which neither routing did alone).
+var FreeCheapest = Strategy{ByFree: true, ByPlan: true, ByPrice: true, Order: func(pool string, seats []Seat) []int {
+	return freeAhead(pool, seats, func(_ string, paid []Seat) []int {
+		idx := identity(len(paid))
+		sort.SliceStable(idx, func(a, b int) bool {
+			sa, sb := paid[idx[a]], paid[idx[b]]
+			if c := cheaper(sa, sb); c != 0 {
+				return c < 0
+			}
+			return soonerLost(sa, sb) < 0
+		})
+		return idx
+	})
+}}
+
+// freeAhead orders seats as FreeExpiring does, the paid with quota left
+// as paid orders them: the free with quota left by when it is lost
+// (soonerLost), those alike in their listed order; then the paid; then
+// the used up, free or paid, as Smart orders its used up (spentBefore).
+func freeAhead(pool string, seats []Seat, paid func(pool string, seats []Seat) []int) []int {
+	var free, pay, spent []int
 	for i, s := range seats {
 		switch {
 		case s.Spent || seatTier(s) == 2:
@@ -559,34 +651,41 @@ var FreeExpiring = Strategy{ByFree: true, ByPlan: true, Order: func(pool string,
 		case s.Free || s.FreePlan:
 			free = append(free, i)
 		default:
-			paid = append(paid, i)
+			pay = append(pay, i)
 		}
 	}
-	sort.SliceStable(free, func(i, j int) bool {
-		x, y := Expires(seats[free[i]]).Truncate(time.Hour), Expires(seats[free[j]]).Truncate(time.Hour)
-		if x.Equal(y) {
-			return false
-		}
-		if x.IsZero() || y.IsZero() {
-			return y.IsZero()
-		}
-		return x.Before(y)
-	})
-	if len(paid) > 1 {
-		sub := make([]Seat, len(paid))
-		for k, i := range paid {
+	sort.SliceStable(free, func(i, j int) bool { return soonerLost(seats[free[i]], seats[free[j]]) < 0 })
+	if len(pay) > 1 {
+		sub := make([]Seat, len(pay))
+		for k, i := range pay {
 			sub[k] = seats[i]
 		}
-		by := Smart.Order(pool, sub)
-		ordered := make([]int, len(paid))
+		by := paid(pool, sub)
+		ordered := make([]int, len(pay))
 		for k, i := range by {
-			ordered[k] = paid[i]
+			ordered[k] = pay[i]
 		}
-		paid = ordered
+		pay = ordered
 	}
 	sort.SliceStable(spent, func(i, j int) bool { return spentBefore(seats[spent[i]], seats[spent[j]]) })
-	return append(append(free, paid...), spent...)
-}}
+	return append(append(free, pay...), spent...)
+}
+
+// soonerLost compares two seats by when what they have left is first
+// lost (Expires), to the hour: the sooner first, one that tells none
+// after one that does; 0 for the same hour, or neither told.
+func soonerLost(a, b Seat) int {
+	x, y := Expires(a).Truncate(time.Hour), Expires(b).Truncate(time.Hour)
+	switch {
+	case x.Equal(y):
+		return 0
+	case x.IsZero():
+		return 1
+	case y.IsZero():
+		return -1
+	}
+	return x.Compare(y)
+}
 
 // Expires is when the soonest of what a seat has left is lost: the first
 // of its windows' renewals (Soon) and its credits' lapse (Lapse), zero
@@ -617,21 +716,29 @@ func Expires(s Seat) time.Time {
 // routed its own way keeps it.
 var Cheapest = Strategy{ByPrice: true, Order: func(_ string, seats []Seat) []int {
 	idx := identity(len(seats))
-	sort.SliceStable(idx, func(a, b int) bool {
-		sa, sb := seats[idx[a]], seats[idx[b]]
-		if sa.Priced != sb.Priced {
-			return sa.Priced
-		}
-		if !sa.Priced {
-			return false
-		}
-		if !sameCost(sa.Cost, sb.Cost) {
-			return sa.Cost < sb.Cost
-		}
-		return !sameCost(sa.CacheCost, sb.CacheCost) && sa.CacheCost < sb.CacheCost
-	})
+	sort.SliceStable(idx, func(a, b int) bool { return cheaper(seats[idx[a]], seats[idx[b]]) < 0 })
 	return idx
 }}
+
+// cheaper compares two seats as Cheapest orders them: a priced one before
+// one whose price isn't known, then by Cost, then by CacheCost, prices a
+// hair apart (sameCost) the same; 0 for those alike, or neither priced.
+func cheaper(a, b Seat) int {
+	switch {
+	case a.Priced != b.Priced:
+		if a.Priced {
+			return -1
+		}
+		return 1
+	case !a.Priced:
+		return 0
+	case !sameCost(a.Cost, b.Cost):
+		return cmp.Compare(a.Cost, b.Cost)
+	case !sameCost(a.CacheCost, b.CacheCost):
+		return cmp.Compare(a.CacheCost, b.CacheCost)
+	}
+	return 0
+}
 
 // SmallFirst sends a request to the member whose model has the smallest
 // context window, so the big ones are kept for the requests only they
@@ -692,6 +799,8 @@ var Builtin = map[string]Strategy{
 	provider.Fastest:      Fastest,
 	provider.Cheapest:     Cheapest,
 	provider.Drain:        Drain,
+	provider.PaceDrain:    PaceDrain,
 	provider.FreeExpiring: FreeExpiring,
+	provider.FreeCheapest: FreeCheapest,
 	provider.SmallFirst:   SmallFirst,
 }
