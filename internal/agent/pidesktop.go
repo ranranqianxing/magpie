@@ -312,12 +312,18 @@ func piDesktopRowFor(gw string) piDesktopRow {
 }
 
 // piDesktopU32 is n as PI-Desktop's u32 limits take it: 0 (its default)
-// for none, and at most 2³²-1.
+// for none, and at most 2³²-1. The limit is not written as an int
+// constant: 2³²-1 does not fit in a 32-bit int, so windows/386 would
+// not compile. On those systems n already fits under it.
 func piDesktopU32(n int) int {
 	if n <= 0 {
 		return 0
 	}
-	return min(n, 1<<32-1)
+	max := int64(^uint32(0))
+	if int64(n) > max {
+		return int(max)
+	}
+	return n
 }
 
 // piDesktopAlias is name cut to the characters PI-Desktop keeps in an
