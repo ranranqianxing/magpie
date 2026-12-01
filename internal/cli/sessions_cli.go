@@ -339,11 +339,13 @@ func sessionList(w io.Writer, o sessionsOpts, all []sessions.Session, now time.T
 	rows := make([]row, len(out))
 	var wn, ww, wf, wt int
 	for i, s := range out {
-		c := cost(stats.Totals{Cost: s.Cost, Unpriced: s.Unpriced})
-		if s.Cost == 0 && s.Unpriced == 0 && s.Spent() == 0 {
+		// the whole conversation, its subagents' own sessions with it
+		all := s.Conversation()
+		c := cost(stats.Totals{Cost: all.Cost, Unpriced: all.Unpriced})
+		if all.Cost == 0 && all.Unpriced == 0 && all.Spent() == 0 {
 			c = faint.Render("—")
 		}
-		rows[i] = row{agoAt(s.Last, now), nameOf(names, s.Agent), filepath.Base(s.Cwd), trunc(oneLine(s.Title), 48), fmtTokens(s.Spent()), c}
+		rows[i] = row{agoAt(s.Last, now), nameOf(names, s.Agent), filepath.Base(s.Cwd), trunc(oneLine(s.Title), 48), fmtTokens(all.Spent()), c}
 		wn, ww, wf, wt = max(wn, len(rows[i].when)), max(ww, len(rows[i].who)), max(wf, len(rows[i].where)), max(wt, len(rows[i].tokens))
 	}
 	for _, r := range rows {
@@ -424,7 +426,7 @@ func sessionStats(w io.Writer, o sessionsOpts, st sessions.Stats, now time.Time)
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, faint.Render("  "+pad("date", 14)+pad("tokens", 9)+pad("cost", 10)+pad("cache read", 12)+pad("active", 9)))
 	for _, d := range days {
-		day, _ := time.ParseInLocation(time.DateOnly, d.Date, time.Local)
+		day, _ := time.ParseInLocation(time.DateOnly, d.Date, sessions.Local())
 		c := faint.Render(pad("—", 9))
 		if d.Cost > 0 {
 			c = pad(cost(stats.Totals{Cost: d.Cost}), 9)
@@ -536,7 +538,7 @@ func agoAt(t, now time.Time) string {
 	case d < 60*24*time.Hour:
 		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
 	}
-	return t.In(time.Local).Format("2006-01-02")
+	return t.In(sessions.Local()).Format("2006-01-02")
 }
 
 func nameOf(names map[string]string, id string) string {

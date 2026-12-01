@@ -68,6 +68,12 @@ func readsKeyWindows(p Provider) bool {
 	if _, ok := planQuotaSourceOf(p); ok {
 		return true
 	}
+	// a Cline API key's ClinePass limits, which its card has read since
+	// #79 while routing knew nothing of them: the Routing page showed a
+	// ClinePass seat with no bar and no reset (xzhih on X)
+	if clineKeyCard(p) {
+		return true
+	}
 	return accountPlanOf(p) != ""
 }
 
@@ -75,10 +81,10 @@ func readsKeyWindows(p Provider) bool {
 // account tells, not the key: Volcengine Ark's Coding and Agent Plans and
 // Tencent Cloud's Token Plan Enterprise and Alibaba Cloud's Token Plan, read
 // with the account's access key (volcengine_usage.go, tencent_usage.go,
-// alibaba_usage.go), and StepFun's Step Plan and the Qwen AI platform's
+// alibaba_usage.go), StepFun's Step Plan, read with the key or magpie's
+// sign-in to the platform (stepfun_plan.go), and the Qwen AI platform's
 // Token Plan and Baidu Qianfan's Token Plan Personal, read with magpie's
-// sign-in to the platform (stepfun_plan.go, qianwen_plan.go,
-// qianfan_plan.go). The
+// sign-in to the platform (qianwen_plan.go, qianfan_plan.go). The
 // Usage page had their windows while routing had none, and the Routing
 // page said "one key" of a plan with them (chen on Discord). "" for any
 // other key, or one whose access key magpie isn't given; said without
@@ -129,10 +135,10 @@ func accountPlanWindows(ctx context.Context, q Provider) (keyReading, error) {
 		site, _ := aliPlanSite(q)
 		c = aliPlanQuota(q.Via(ctx), q, site)
 	case "stepfun":
-		if !StepFunSignedIn(q.ID) {
+		if !stepPlanReadable(q) {
 			return keyReading{}, nil
 		}
-		c = stepPlanQuota(q.Via(ctx), q)
+		c = stepPlanQuota(q.Via(ctx), q, stepPlanSessionFor(q))
 	case "qianwen":
 		if !QianwenSignedIn(q.ID) {
 			return keyReading{}, nil
@@ -275,7 +281,10 @@ func (e *keyAllowance) keep(a Allowance, share float64, now time.Time) (renewed,
 func keyWindows(ctx context.Context, p Provider) (keyReading, error) {
 	q := p
 	if saved, err := Find(p.ID); err == nil {
-		q = *saved
+		// at the endpoints of the plan the key is for (KeyAccount.Plan),
+		// as its card is read: a Step Plan key beside pay-as-you-go ones
+		// is asked its plan where the plan is told, not at the provider's
+		q = saved.atKeyPlan(keyPlanOf(*saved, p))
 		q.Key = p.Key
 	}
 	var r keyReading
@@ -289,10 +298,46 @@ func keyWindows(ctx context.Context, p Provider) (keyReading, error) {
 		r.plan, r.ws, _, err = planKeyWindows(q.Via(ctx), q, src, q.Key)
 		return r, err
 	}
+	if clineKeyCard(q) {
+		// as its card reads them (KeyBalances): the limits failing
+		// beside a balance read is a failed read, never "no windows"
+		r.ws, r.balance, err = clineKeyUsage(ctx, q)
+		if err != nil {
+			return keyReading{}, err
+		}
+		return r, nil
+	}
 	var parts []BalancePart
 	r.balance, parts, r.split, r.ws, _, _, err = balanceRead(ctx, q)
 	r.parts = cardParts(parts)
 	return r, err
+}
+
+// keyWindowsOfPlan is whether keyWindows weighs p's key by its plan's
+// windows (a plan source's, or its account's plan's) rather than by
+// what its balance tells.
+func keyWindowsOfPlan(p Provider) bool {
+	if sub2APIKeyLimits(p) {
+		return false
+	}
+	if _, ok := planQuotaSourceOf(p); ok {
+		return true
+	}
+	return accountPlanOf(p) != ""
+}
+
+// keyPlanOf is the plan (KeyAccount.Plan) saved, a provider as saved, has
+// p's key in use on: that key's own, else p's (a key not saved yet).
+func keyPlanOf(saved, p Provider) string {
+	if saved.Key == p.Key {
+		return saved.KeyPlan
+	}
+	for _, k := range saved.Keys {
+		if k.Key == p.Key {
+			return k.Plan
+		}
+	}
+	return p.KeyPlan
 }
 
 // keyCardTag is what p's key's card is kept on disk by (keepLast): its
@@ -312,6 +357,10 @@ func keyCardTag(p Provider) string {
 			site, _ := aliPlanSite(p)
 			return keyTag("alibaba "+site.region, p.AccessKeyID)
 		case "stepfun":
+			if stepPlanByKey(p) {
+				// each key's plan its own card (stepPlanQuotas)
+				return keyTag("plan", p.Key)
+			}
 			return keyTag("stepfun", p.ID)
 		case "qianwen":
 			return keyTag("qianwen", p.ID)
@@ -342,6 +391,9 @@ func keyAllowanceOf(p Provider, ws []QuotaWindow, now time.Time) Allowance {
 // p's list's as it is now (costsNothing); ws as it is at any other
 // vendor, or with none free. A window still counts model "", the key.
 func (p Provider) paidOnly(ws []QuotaWindow) []QuotaWindow {
+	if len(ws) > 0 && clineKeyCard(p) {
+		return clinePassOnly(ws)
+	}
 	if len(ws) == 0 || !p.atOpenCodeGo() {
 		return ws
 	}
@@ -362,6 +414,29 @@ func (p Provider) paidOnly(ws []QuotaWindow) []QuotaWindow {
 		}
 	}
 	return out
+}
+
+// clinePassOnly is ws, a Cline key's ClinePass limits, each made to count
+// only the plan's models (cline-pass/…): Cline serves its free models
+// apart from the plan's quota ("separate from ClinePass quota", its
+// recommended-models feed) and its other models from the account's
+// credits, so a week used up holds neither. A window still counts model
+// "", the key.
+func clinePassOnly(ws []QuotaWindow) []QuotaWindow {
+	out := slices.Clone(ws)
+	for i, w := range out {
+		if w.Model == "" && w.Family == "" && w.matches == nil {
+			out[i].matches = clinePassModel
+		}
+	}
+	return out
+}
+
+// clinePassModel says model, as routing asks for it, draws on ClinePass's
+// limits: one of the plan's, or "" for the key itself.
+func clinePassModel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	return m == "" || strings.HasPrefix(m, clinePassPrefix) || strings.Contains(m, "/"+clinePassPrefix)
 }
 
 // lastKeyAllowance is p's key's windows as its card last read them, kept

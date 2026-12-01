@@ -37,8 +37,9 @@ package agent
 // with the two variables and --model when settings.json's model is still
 // magpie's and as it is otherwise (cli/agy_cli.go); PowerShell's asks
 // `magpie agy env` for them, since the app it would run is a GUI program
-// PowerShell doesn't wait for. A terminal open before takes the command
-// from the row.
+// PowerShell doesn't wait for (psReadEnv: the answer is piped on, or
+// PowerShell doesn't read it either). A terminal open before takes the
+// command from the row.
 
 import (
 	"encoding/json"
@@ -125,7 +126,7 @@ func agyFunction(kind, prog string) string {
     if (-not $real) { Write-Error 'agy is not installed'; return }
     $start = @{}
     if (Test-Path -LiteralPath ` + q + `) {
-        foreach ($l in @(& ` + q + ` agy env)) { $k, $v = "$l" -split '=', 2; if ($v) { $start[$k] = $v } }
+` + psReadEnv(q, "agy") + `
     }
     if (-not $start.model -or @($args | Where-Object { "$_" -match '^--?(remote-control)(=|$)|^remote-control$' }).Count) { & $real @args; return }
     $was = $env:GEMINI_API_KEY, $env:GOOGLE_GEMINI_BASE_URL
@@ -238,6 +239,34 @@ func agy(home string) *Agent { return agyIn(here(home)) }
 
 // agyIn is agy at a place: this machine's home, or a WSL distro's, whose
 // shells get a function of their own (agyDistroFunction).
+// agyThroughApp is agy's Agent.ThroughApp: agy takes its gateway from
+// the Antigravity app's ~/.gemini/config/config.json, the file magpie
+// wires the app in, and has no setting of its own to stay off it. Tried
+// with agy 1.5.20: a gateway turned off or emptied in its settings.json is
+// ignored, --settings refuses the key, an empty AGY_LLM_GATEWAY_URL is
+// read as unset, and admin_settings.json turns the app off too. The
+// legacy ~/.antigravity/settings.json goes unread. So with the app on
+// magpie, agy is too, connected here or not (KorwinTeo on X). An
+// organisation's gateway or AGY_LLM_GATEWAY_URL naming another one wins
+// over the file, and then neither is on magpie.
+func agyThroughApp(at place) func() string {
+	f := newAgyFile(at.open(antigravityFiles(at.home)[0]))
+	return func() string {
+		if !f.wired() {
+			return ""
+		}
+		if p := antigravityAdminPath(); p != "" {
+			if u, ok := edit.GetJSON(p, "gateway.url"); ok && u != "" && u != gateway.URL() {
+				return ""
+			}
+		}
+		if u := os.Getenv("AGY_LLM_GATEWAY_URL"); u != "" && u != gateway.URL() {
+			return ""
+		}
+		return "Antigravity"
+	}
+}
+
 func agyIn(at place) *Agent {
 	home := at.home
 	dir := at.open(filepath.Join(home, ".gemini", "antigravity-cli"))
@@ -361,6 +390,7 @@ func agyIn(at place) *Agent {
 	return &Agent{
 		ID: "agy", Name: "Antigravity CLI", Icon: "antigravity-color", Aliases: []string{"antigravity-cli"}, Spelled: prefixed, NoNames: true,
 		Bin: "agy", Dir: dir, Path: path,
+		ThroughApp: agyThroughApp(at),
 		Launch: func() string {
 			if v := get(); usesMagpie(v) {
 				return launch(v)
@@ -485,7 +515,7 @@ func agyIn(at place) *Agent {
 				}
 				return withVia(group("Antigravity CLI", own), "agy", magpieID+"/")
 			},
-		}, agyEffortField(func() bool { return !at.cold && usesMagpie(get()) })}, agyFastTools(at)...),
+		}, agyEffortField(func() bool { return !at.cold && usesMagpie(get()) }), agySubagentField(func() bool { return !at.cold && usesMagpie(get()) })}, agyFastTools(at)...),
 	}
 }
 
@@ -534,12 +564,15 @@ func agyFastTools(at place) []Field {
 }
 
 // agyLevelNames are the levels a custom model of agy's takes as its
-// thinkingLevel, weakest first: agy 1.5.9 takes low, medium and high
-// ("customModels %q: ignoring thinkingLevel %q (want low, medium, or
-// high)") and asks the model at it (generationConfig.thinkingConfig.
-// thinkingLevel), which the gateway asks for over the row's
-// (agyLevelAsked).
-var agyLevelNames = []string{"low", "medium", "high"}
+// thinkingLevel, weakest first: agy 1.5.20 takes low, medium, high, xhigh
+// and max ("customModels %q: ignoring thinkingLevel %q (want low, medium,
+// high, xhigh, or max)"; 1.5.9 took the first three) and asks the model
+// at it (generationConfig.thinkingConfig.thinkingLevel), which the gateway
+// asks for over the row's (agyLevelAsked). With low, medium and high
+// alone, a model of high and max (DeepSeek V4, GLM-5.3) had no level to
+// pick in agy's /model (Neo on Discord). An older agy ignores the level
+// it doesn't take and asks the model's own (thinkingBudget -1).
+var agyLevelNames = []string{"low", "medium", "high", "xhigh", "max"}
 
 // agyLevels are the levels of efforts agy's custom models can ask, weakest
 // first: none unless two or more, as one is no choice.
@@ -582,6 +615,30 @@ func agyConnectWas() string {
 		return m
 	}
 	return ""
+}
+
+// agySubagentField picks the model agy's subagents and swarm workers run
+// on. They name only agy's own Gemini models (invoke_subagent's flash,
+// pro and flash_lite, a swarm worker's gemini-4-hydrogen-high …), never
+// a custom one, and agy has no setting that maps them: its Orchestrator's
+// planner and executor are for a Google sign-in only, not the API key
+// magpie starts it with (agy 1.5.19). So it is magpie's setting
+// (settings.AgySubagentModel), which the gateway reads on each request
+// (gateway agySubagentPick): Live, no restart of agy. Labelled as
+// every agent's "subagent model" and keyed as Pi's, it is the opened row's
+// Subagents line, as Pi's and Kimi Code's are.
+func agySubagentField(on func() bool) Field {
+	return Field{
+		Key: "subagent", Label: "subagent model", Quiet: true, Live: true,
+		Get: provider.AgySubagentModel,
+		Set: provider.SetAgySubagentModel,
+		Options: func(map[string]string) []Option {
+			if !on() {
+				return nil
+			}
+			return viaMagpie("agy", "")
+		},
+	}
 }
 
 // agyEffortField is effortField for agy.

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -47,6 +48,7 @@ func appliedLoad() map[string]applied {
 	if b, err := os.ReadFile(appliedPath()); err == nil {
 		json.Unmarshal(b, &out)
 	}
+	genAppliedInto(out)
 	return out
 }
 
@@ -55,6 +57,11 @@ func appliedLoad() map[string]applied {
 // file is copied aside first, and one that can't be copied isn't written
 // over (#2263).
 func appliedSave(m map[string]applied) {
+	// a generation's record (gen.go) stays in memory, never in the file
+	if genAppliedHeld() {
+		m = maps.Clone(m)
+		maps.DeleteFunc(m, func(id string, _ applied) bool { return isGenKey(id) })
+	}
 	if err := lastgood.KeepUnparsed(appliedPath(), lastgood.Into[map[string]applied]); err != nil {
 		log.Printf("applied.json wasn't written over: %v", err)
 		return
@@ -69,6 +76,9 @@ func appliedSave(m map[string]applied) {
 // drift asks it, for every agent a poll lists, so the file is parsed once
 // a change and the map is shared: callers only read it.
 func appliedOf(id string) applied {
+	if isGenKey(id) {
+		return genAppliedOf(id)
+	}
 	appliedMu.Lock()
 	defer appliedMu.Unlock()
 	m, _ := filememo.Read("applied", appliedPath(), func(b []byte) (map[string]applied, error) {
@@ -82,6 +92,10 @@ func appliedOf(id string) applied {
 // record keeps what a field reads after magpie set it; a field put back to
 // the agent's default is magpie's no longer.
 func record(id, key, v string) {
+	if isGenKey(id) {
+		genRecord(id, key, v)
+		return
+	}
 	appliedMu.Lock()
 	defer appliedMu.Unlock()
 	m := appliedLoad()
@@ -115,8 +129,8 @@ func (a *Agent) Apply(key, v string) error {
 		return nil
 	}
 	// a found group named by its old id is written as it is listed now,
-	// auto/<model> (autoref.go)
-	if pub, ok := a.publicValue(v); ok {
+	// auto/<model> (autoref.go); the user's own setting is as they wrote it
+	if pub, ok := a.publicValue(v); ok && !f.Own {
 		v = pub
 	}
 	was := a.Values()
@@ -146,6 +160,9 @@ type Drift struct {
 	// Kind says what is off:
 	//   "unwired"  the model is magpie's but the config no longer sends it
 	//              through magpie (Check);
+	//   "outside"  the config is right, but something beyond it that
+	//              setting it again can't change takes the agent's
+	//              requests elsewhere (Outside);
 	//   "replaced" a magpie model magpie set was replaced by the agent's own;
 	//   "bypassed" the config is right, yet the agent was used since and
 	//              nothing of it reached the gateway — it runs on an old
@@ -228,6 +245,11 @@ func (a *Agent) drift(memo *valueMemo) *Drift {
 	if a.Check != nil {
 		if d := a.Check(); d != "" {
 			return &Drift{Kind: "unwired", Field: on.Key, Now: vals[on.Key], Want: vals[on.Key], Detail: d}
+		}
+	}
+	if a.Outside != nil {
+		if d := a.Outside(); d != "" {
+			return &Drift{Kind: "outside", Field: on.Key, Now: vals[on.Key], Want: vals[on.Key], Detail: d}
 		}
 	}
 	rec := appliedOf(a.ID)
@@ -622,6 +644,9 @@ func (a *Agent) Pick(key, v string) error {
 		}
 		return a.Apply(key, value)
 	}
+	if f := a.Field(key); f != nil && f.Rewire != nil {
+		return f.Rewire(v)
+	}
 	// the user's own setting never connects the agent to magpie
 	if f := a.Field(key); f != nil && !f.Own && !a.Wired() {
 		vals := a.Values()
@@ -769,9 +794,12 @@ func (a *Agent) connect() (Connection, error) {
 			return Connection{How: "joined"}, err
 		}
 	}
-	// the models the Remote magpie's same agent is on (remote_picks.go)
-	if c, ok, err := a.connectRemote(); ok || err != nil {
-		return c, err
+	// the models the Remote magpie's same agent is on (remote_picks.go);
+	// not for files made for another computer (gen.go)
+	if !isGenKey(a.ID) {
+		if c, ok, err := a.connectRemote(); ok || err != nil {
+			return c, err
+		}
 	}
 	// the field magpie is picked in: the one listing magpie's models (for
 	// Gemini CLI its model, its first field being how it signs in), else one
@@ -935,6 +963,11 @@ func (a *Agent) Disconnect() (err error) {
 		return a.Native.Execute(plan)
 	}
 	if !a.Wired() {
+		// nothing of magpie's in its config, but what magpie remembers
+		// setting would still show it changed outside magpie, among those
+		// connected: that goes, as at the end of a Disconnect (Alex on
+		// Discord: Disconnect said done and Nowledge Mem stayed there)
+		a.forgetSetUp()
 		return nil
 	}
 	// the user's say, kept till they connect it again: nothing magpie does
@@ -943,6 +976,8 @@ func (a *Agent) Disconnect() (err error) {
 	stash(map[string]string{a.ID + disconnectedKey: "1"})
 	// the user's own say over a harness Kiro Crew's connect put on
 	kiroCrewUserLeft(a.ID)
+	// and over one Orca runs on
+	orcaUserLeft(a.ID)
 	before, rec := a.Values(), appliedOf(a.ID)
 	if a.Unwire != nil {
 		if err := a.Unwire(); err != nil {

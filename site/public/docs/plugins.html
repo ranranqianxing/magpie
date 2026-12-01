@@ -141,6 +141,7 @@
     <a href="#signin-state">Sign-in state</a>
     <a href="#usage">Usage</a>
     <a href="#checkin">Check-in</a>
+    <a href="#card-actions">Card actions</a>
     <a href="#load">Model load</a>
     <a href="#input">What a plugin is given</a>
     <a href="#ids">Provider ids</a>
@@ -169,6 +170,7 @@
         <li><code>auth.usage</code> says how much of the plan is used. It is magpie’s own hook, and OpenCode ignores it.</li>
         <li><code>auth.refresh</code> renews an account’s token before it runs out, once at a time. It is magpie’s own hook too.</li>
         <li><code>auth.checkin</code> presses the vendor’s daily check-in for an account. It is magpie’s own hook too.</li>
+        <li><code>auth.action</code> runs a button the account’s usage card names, when the user clicks it. It is magpie’s own hook too.</li>
       </ul>
       An agent can send in any API. The gateway translates the request into the API the model speaks (chat completions, Responses, Anthropic Messages or Gemini), hands it to the plugin’s <code>fetch</code>, and streams the answer back.</div>
 
@@ -418,6 +420,7 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
           <li><code>free: true</code>: the plan serves it at no cost to its allowance. Only this flag makes a model free, and magpie never reads it from <code>rate</code>: set it from the vendor’s own word (its list marks the model free, or prices it at $0), not from a rate you worked out.</li>
           <li><code>rate</code>: the credits a request costs, as a multiple, given as a number (<code>0.5</code>) or as the vendor writes it (<code>"x0.5"</code>). <code>0</code> reads as no rate given, not as free.</li>
           <li><code>rateWas</code>: the rate before a discount that is running now.</li>
+          <li><code>tag</code>: a few words of your own that tell the model apart, such as <code>"1M context"</code> or <code>"vision"</code>. Shown as written beside the model’s load, as plain text (markup is shown as typed), trimmed, at most 16 characters. One per model; a model without one shows nothing. The plugin can change it while it runs, with <code>input.magpie.tag</code> (see <a href="#load">Model load</a>).</li>
         </ul>
         Model pickers show them.</li>
       <li><code>serviceTiers</code>, on a model the <code>models</code> hook gives: the service tiers its vendor serves it at, as ids, such as <code>["priority", "ultrafast"]</code>. Codex is offered them in its model list (<code>priority</code> as Fast), and a Chat or Responses request that asks for one of them reaches your <code>fetch</code> with its <code>service_tier</code>. A tier the model doesn’t list isn’t sent where magpie translates the request.</li>
@@ -433,7 +436,7 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
     <p>If what failed was the sign-in, throw an error with <code>signIn: "expired"</code> on it. The account is then marked as needing a new sign-in (see <a href="#signin-state">Sign-in state</a>).</p>
 
     <h2 id="signin"><a class="anchor" href="#signin">Signing in</a></h2>
-    <p>The <code>auth</code> hook is <code>{ provider, methods, loader, usage?, refresh?, refreshLead?, checkin?, icon?, maxConcurrency? }</code>. Each method is a way to sign in that the user can pick. In the app the methods are buttons; in a terminal, <code>magpie plugin login &lt;id&gt; [&lt;method&gt;]</code> asks which one.</p>
+    <p>The <code>auth</code> hook is <code>{ provider, methods, loader, usage?, refresh?, refreshLead?, checkin?, action?, icon?, maxConcurrency? }</code>. Each method is a way to sign in that the user can pick. In the app the methods are buttons; in a terminal, <code>magpie plugin login &lt;id&gt; [&lt;method&gt;]</code> asks which one.</p>
     <h3>An API key</h3>
     <div class="code">
       <span class="lang">api method</span>
@@ -576,7 +579,7 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
     <p>Your <code>fetch</code> gets the same as <code>x-magpie-caller-agent</code>, <code>x-magpie-caller-name</code> and <code>x-magpie-caller-via</code> (comma-separated) in <code>init.headers</code>, each percent-encoded (<code>decodeURIComponent</code>). magpie takes these headers off what your plugin sends, so the vendor never sees them, and the request it gets is the same whoever asked.</p>
 
     <h3 id="pin"><a class="anchor" href="#pin">One account, by its id</a></h3>
-    <p>To test whether one account or key works, list them all and send a request pinned to one. <code>GET /v1/magpie/accounts</code> names every account and API key of every provider, whether or not its vendor tells a quota: its provider, <code>id</code> (a key’s is a fingerprint, never the key), <code>kind</code> (<code>account</code> or <code>key</code>), <code>label</code>, <code>on</code> and <code>pin</code>. No key or token is in it. <code>?provider=&lt;id&gt;</code> lists one provider’s. Send <code>pin</code> as <code>X-Magpie-Account</code> and only that account is tried: no routing, no failover, and its failure comes back as the vendor said it.</p>
+    <p>To test whether one account or key works, list them all and send a request pinned to one. <code>GET /v1/magpie/accounts</code> names every account and API key of every provider, whether or not its vendor tells a quota: its provider, <code>id</code> (a key’s is a fingerprint, never the key), <code>kind</code> (<code>account</code> or <code>key</code>), <code>label</code>, <code>on</code> and <code>pin</code>. No key or token is in it. <code>?provider=&lt;id&gt;</code> lists one provider’s. Send <code>pin</code> as <code>X-Magpie-Account</code> and only that account is tried: no routing, no failover, and its failure comes back as the vendor said it. An account or key turned off (<code>on: false</code>) can be pinned too, to try it before turning it on: it takes that request alone, routing still leaves it out, and a failure doesn’t rest it. A gateway key held to models, accounts or limits gets 403 for one that is off.</p>
     <div class="code">
       <span class="lang">JavaScript</span>
       <pre><span class="k">const</span> base = <span class="s">"http://"</span> + process.env.MAGPIE_ADDR
@@ -635,10 +638,12 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
     family: <span class="s">"Gemini"</span>, pool: <span class="s">"Gemini"</span>, <span class="c">// a model's family, and the group sharing its allowance: the card shows a pool's own windows (no model, no family) in place of its models'</span>
     aside: false,               <span class="c">// true: using it up doesn't stop the account</span>
     runsOutAt: <span class="s">"2026-10-05T00:00:00Z"</span>, runsOut: 120, <span class="c">// when the soonest credits left are lost, and how many</span>
+    outlasts: 80,               <span class="c">// how much of what is left, in unit, outlasts the reset (extra credits in a total that renews with the plan's)</span>
     balance: 6291,              <span class="c">// a prepaid wallet: what is left, in unit; no used or limit</span>
   }],
   resets: { count: 2, until: <span class="s">"…"</span>, byWindow: false, fiveHour: 1, weekly: 1 }, <span class="c">// resets the account may spend</span>
   signIn: <span class="s">"kept"</span>,               <span class="c">// as X-Magpie-Sign-In</span>
+  actions: [{ id: <span class="s">"use-reset"</span>, label: <span class="s">"Use a banked reset"</span>, confirm: <span class="s">"…"</span> }], <span class="c">// the card's buttons, see Card actions</span>
 }</pre>
     </div>
     <p>Times are ISO strings or epoch numbers, in seconds or in milliseconds. Without <code>signIn</code>, an <code>error</code> that says to sign in again marks the account, and a clean read clears the mark.</p>
@@ -670,6 +675,43 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
     </table></div>
     <p><code>streak</code> is the days in a row, and <code>message</code> is shown as it is. A hook that throws, or answers no outcome above, is <code>failed</code>. It runs in the account’s scope, so a token it renews with <code>client.auth.set</code> is saved to that account.</p>
 
+    <h2 id="card-actions"><a class="anchor" href="#card-actions">Card actions</a></h2>
+    <p>An account’s usage card can carry buttons of the plugin’s own: use one of the vendor’s banked resets, say, or open the vendor’s top-up page. <code>auth.usage</code> names them in <code>actions</code>, and <code>auth.action</code>, magpie’s own hook (OpenCode ignores it), runs one when the user clicks it. magpie shows them where its own cards’ buttons are: on the Usage page, in the menu bar panel, on the terminal’s Usage page (<kbd>a</kbd>) and in <code>magpie quota action &lt;provider&gt;[/&lt;account&gt;] [&lt;id&gt;]</code>. An action runs only on the user’s click, never on a timer, a reading or a request.</p>
+    <div class="code">
+      <span class="lang">auth hook</span>
+      <pre><span class="k">export const</span> AcmePlugin = <span class="k">async</span> ({ magpie }) =&gt; ({
+  auth: {
+    provider: <span class="s">"acme"</span>,
+    <span class="k">async</span> usage(getAuth) {
+      <span class="k">const</span> r = <span class="k">await</span> readPlan((<span class="k">await</span> getAuth()).access)
+      <span class="k">return</span> {
+        windows: r.windows,
+        resets: { count: r.banked },
+        <span class="c">// a magpie that shows them says so; an older one ignores the field</span>
+        actions: magpie?.cardActions ? [
+          ...(r.banked ? [{ id: <span class="s">"use-reset"</span>, label: <span class="s">"Use a banked reset"</span>, confirm: <span class="s">"Uses one of your "</span> + r.banked + <span class="s">" banked resets now."</span> }] : []),
+          { id: <span class="s">"top-up"</span>, label: <span class="s">"Top up"</span> },
+        ] : <span class="k">undefined</span>,
+      }
+    },
+    <span class="k">async</span> action(getAuth, provider, { id, signal }) {
+      <span class="k">if</span> (id === <span class="s">"top-up"</span>) <span class="k">return</span> { url: <span class="s">"https://acme.example/billing"</span> }
+      <span class="k">await</span> spendReset((<span class="k">await</span> getAuth()).access, signal) <span class="c">// throws with the vendor's reason</span>
+      <span class="k">return</span> { message: <span class="s">"Reset used"</span> }
+    },
+  },
+})</pre>
+    </div>
+    <div class="table-wrap"><table>
+      <tr><th>Field</th><th>Meaning</th></tr>
+      <tr><td><code>id</code></td><td>What <code>auth.action</code> is given: lower-case letters, digits, <code>_</code> and <code>-</code>, 40 at most.</td></tr>
+      <tr><td><code>label</code></td><td>The button, as written, in every language: 40 characters at most.</td></tr>
+      <tr><td><code>confirm</code></td><td>A question magpie asks in its own sheet before the action runs, for one that spends something. 300 characters at most. Left out, a click runs it at once.</td></tr>
+    </table></div>
+    <p><code>auth.action(getAuth, provider, { id, signal })</code> runs in the account’s scope, as <code>usage</code> does, and answers <code>{ message?, url? }</code>. magpie shows <code>message</code> (300 characters at most), or “Done” when there is none. An <code>https://</code> <code>url</code> is opened in the user’s browser after the click, and any other is dropped. A hook that throws failed, and its message is shown. Then the card is read again, so <code>usage</code> says what changed.</p>
+    <p>magpie keeps the first 4 actions with a good <code>id</code> and a <code>label</code>, and drops an <code>id</code> seen before. It keeps them only when the plugin has <code>auth.action</code>, and runs only an <code>id</code> the account’s last reading named. A card read from another computer’s magpie, or kept from an earlier reading because the last one failed, shows none. magpie handles no payments: a top-up is the vendor’s own page, which <code>url</code> opens.</p>
+    <p>A magpie older than v0.1.5169 shows no actions and never calls <code>auth.action</code>. Check <code>magpie?.cardActions</code> in the plugin’s input before naming them. Where it isn’t <code>true</code>, leave <code>actions</code> out: the card still shows <code>resets</code>, and OpenCode, which has no <code>magpie</code> input, runs the plugin as before.</p>
+
     <h2 id="load"><a class="anchor" href="#load">Model load</a></h2>
     <p>A vendor that queues requests to a busy model can have the plugin say how busy each model is, with <code>input.magpie.load(provider, loads)</code>, magpie’s own (OpenCode has none). <code>loads</code> maps a model id to a percent from 0 up, or to <code>null</code> to say it isn’t known any more. The plugin calls it whenever it likes, from its own timer: magpie doesn’t ask for it.</p>
     <div class="code">
@@ -686,11 +728,23 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
     </div>
     <ul>
       <li><b>Values.</b> 100 is as busy as the vendor serves at once; a vendor that queues reports past it (200 is twice that). A number below 0 counts as 0, and one past 10000 as 10000, a sanity cap. Anything else (a string, <code>NaN</code>) is dropped. Model ids match whatever their case, and <code>model@256k</code> has its model’s load unless reported itself. One call takes up to 1000 models and returns how many it took. A provider that isn’t a string, or a <code>loads</code> that isn’t an object, throws a <code>TypeError</code>.</li>
+      <li><b>Accounts.</b> When a provider’s accounts differ in how busy a model is (each its own plan, permissions or pool), report for one of them with a third argument: <code>input.magpie.load(provider, loads, { account })</code>, <code>account</code> the key <code>input.magpie.account(provider)</code> gives in that account’s request. Each account keeps its own; an account with none of its own goes by the provider’s, reported without <code>account</code>. An account that isn’t one of the provider’s throws a <code>TypeError</code>. A load reported without <code>account</code> is the provider’s, even from inside one account’s request: a timer started there isn’t that account’s.</li>
       <li><b>Freshness.</b> Each model’s load counts for five minutes from the call that reported it. After that it is unknown, never 0: a plugin that stops calling leaves its models where they were. A model a call doesn’t name keeps its last load until its own five minutes run out.</li>
-      <li><b>Where it shows.</b> The provider editor shows it by the model, a small grey number.</li>
-      <li><b>Routing.</b> With Settings › Models › Routing › Busy models last set (Off by default; over 50, 70, 80 or 90%, or Custom… for any number from 1 to 9999, such as 150 for a vendor that queues), a model reported busier than that goes behind every other candidate a request could go to, ahead of those resting after a failure. A conversation it answered moves to the one that leads at its next turn; within a turn it stays. A model with no load known keeps its place. The Routing trace says <code>busy</code> with the load.</li>
+      <li><b>Where it shows.</b> The provider editor shows it by the model, a small grey number; when the accounts on differ, the least to the most busy (18–60%). Its tooltip names each account’s, a lone account’s too. The Agents page shows it by the model picked and in the model picker, with the same tooltip; an agent set to one account shows that account’s alone.</li>
+      <li><b>Routing.</b> With Settings › Models › Routing › Busy models last set (Off by default; over 50, 70, 80 or 90%, or Custom… for any number from 1 to 9999, such as 150 for a vendor that queues), a model reported busier than that goes behind every other candidate a request could go to, ahead of those resting after a failure. A conversation it answered moves to the one that leads at its next turn; within a turn it stays. Each account is judged by its own load, else the provider’s. A model with no load known keeps its place. The Routing trace says <code>busy</code> with the load.</li>
     </ul>
-    <p>A plugin written for older hosts checks <code>input.magpie?.load</code> first, as above.</p>
+    <p>What doesn’t change from minute to minute (a long context, a model that sees images) goes in the model’s own <code>tag</code> (see <a href="#provider">models</a>), drawn beside the load in the same places. A tag that does change, such as what the vendor is doing now, the plugin sends with <code>input.magpie.tag(provider, tags)</code> whenever it learns it, without listing its models again:</p>
+    <div class="code">
+      <span class="lang">plugin</span>
+      <pre>input.magpie?.tag?.(<span class="s">"acme"</span>, { <span class="s">"acme-large"</span>: <span class="s">"queue 2 min"</span>, <span class="s">"acme-small"</span>: <span class="s">""</span>, <span class="s">"acme-mini"</span>: <span class="k">null</span> })</pre>
+    </div>
+    <ul>
+      <li><b>Values.</b> <code>tags</code> maps a model id to its whole tag: a string, cleaned as <code>tag</code> is (plain text, trimmed, at most 16 characters); <code>""</code> to show none; or <code>null</code> to give back the tag the model was listed with. Each call sends the whole tag, never a part to add to the last one. A model a call doesn’t name keeps its tag. Anything else is dropped. Model ids match whatever their case, and <code>model@256k</code> has its model’s tag unless sent itself. One call takes up to 1000 models and returns how many it took. A provider that isn’t a string, or a <code>tags</code> that isn’t an object, throws a <code>TypeError</code>.</li>
+      <li><b>Before the model.</b> A tag may name a model the provider doesn’t list yet: it shows once the model is listed.</li>
+      <li><b>How long.</b> A tag stands until the plugin sends another; it doesn’t run out. None is kept when the plugin host starts again, so the listed tags stand until the plugin sends them again, as it loads.</li>
+      <li><b>Where it shows.</b> In place of the listed tag, in the provider editor, on the Agents page and in the model picker, within a minute while they are open.</li>
+    </ul>
+    <p>A plugin written for older hosts checks <code>input.magpie?.load</code> and <code>input.magpie?.tag</code> first, as above.</p>
 
     <h2 id="input"><a class="anchor" href="#input">What a plugin is given</a></h2>
     <p>magpie hands a plugin what OpenCode’s <code>PluginInput</code> has, as far as it has meaning without an OpenCode server:</p>
@@ -705,9 +759,10 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
       <tr><td><code>project</code></td><td><code>{ id: "magpie", worktree }</code>.</td></tr>
       <tr><td><code>$</code></td><td>Bun’s shell.</td></tr>
       <tr><td><code>serverUrl</code></td><td>A placeholder; no OpenCode server is behind it.</td></tr>
-      <tr><td><code>magpie.option</code>, <code>.options</code>, <code>.load</code></td><td>magpie’s own: the plugin’s options as the user set them, and <a href="#load">its models’ load</a>.</td></tr>
+      <tr><td><code>magpie.option</code>, <code>.options</code>, <code>.load</code>, <code>.tag</code></td><td>magpie’s own: the plugin’s options as the user set them, and <a href="#load">its models’ load and tags</a>.</td></tr>
+      <tr><td><code>magpie.cardActions</code></td><td><code>true</code> where magpie shows a card’s <a href="#card-actions">actions</a>.</td></tr>
     </table></div>
-    <p>The hooks magpie calls are <code>config</code>, <code>auth</code> (its methods, <code>loader</code>, <code>usage</code>, <code>refresh</code> and <code>checkin</code>), <code>provider.models</code> and <code>chat.headers</code>. A plugin’s other hooks (<code>tool</code>, <code>event</code>, <code>chat.params</code>, …) are not called. The agent runs its own tools.</p>
+    <p>The hooks magpie calls are <code>config</code>, <code>auth</code> (its methods, <code>loader</code>, <code>usage</code>, <code>refresh</code>, <code>checkin</code> and <code>action</code>), <code>provider.models</code> and <code>chat.headers</code>. A plugin’s other hooks (<code>tool</code>, <code>event</code>, <code>chat.params</code>, …) are not called. The agent runs its own tools.</p>
 
     <h2 id="ids"><a class="anchor" href="#ids">Provider ids</a></h2>
     <ul>

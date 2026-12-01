@@ -30,6 +30,9 @@ const editMirror = (r, s, v) => import("./mirroredit.js").then(() => { mirrorEdi
 window.renderUpdateMirror = function (r, s) {
   r.classList.add("update-mirror-row");
   const who = r.querySelector(".who"), val = r.querySelector(".val");
+  // the value is centred and moves as the field opens: the click hold
+  // keeps the row in place instead (#6739)
+  val.dataset.unrolls = "";
   who.querySelector(".sub")?.remove();
   val.replaceChildren();
   const sub = el("div", "sub");
@@ -59,4 +62,23 @@ window.renderUpdateMirror = function (r, s) {
     add.onclick = () => editMirror(r, s, "");
     val.append(el("code", "", from === "github" ? "github.com" : "usemagpie.ai"), add);
   }
+};
+
+// the header's Update pill hidden by its × for 3 days, across the releases
+// out meanwhile (u.quiet): the row says so and offers it back
+window.pillQuiet = function (pill, s) {
+  if (s.noUpdatePill) return;
+  api(updatePath("update")).then((u) => {
+    if (!pill.isConnected || !u?.quiet) return;
+    pill.querySelector(".sub").textContent = t("Hidden for 3 days");
+    const back = el("button", "text", t("Show again"));
+    back.onclick = () => skipUpdate("");
+    pill.querySelector(".val").prepend(back);
+  }, () => {});
+};
+// in a container, the update webhook under Advanced after the page's list,
+// drawn by updatehook.js; out of one, none (and an old one goes)
+window.hookFold = function (about, s) {
+  if (!s.updateHookShow) return about.parentNode.querySelector(":scope > .update-hook-fold")?.remove();
+  import("./updatehook.js").then(() => about.isConnected && drawHookFold(about, s), statusErr);
 };

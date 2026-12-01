@@ -1,0 +1,23 @@
+# X accounts on the contributors page (usemagpie.ai/docs/contributors)
+# whose owners say a GitHub login is theirs:
+# "x-handle github-login" a line. Lines after # are comments.
+#
+# A line joins nothing by itself. At each deploy the build reads that
+# login's public GitHub profile, and the X account's credits go under
+# the login only while the profile names that X account (its X link in
+# Social accounts, or the Twitter username). A login a commit already
+# credits has its profile read anyway, so its line is the claim's record.
+#
+# A line is added on the X account owner's word and reviewed like code;
+# the proof is the profile, never the line.
+#
+# "discord:<id> github-login name…" joins a Discord account the same way:
+# its id (Copy User ID), the login, and the names that account is credited
+# under. Its credits on Discord, or on no platform, under those names go
+# under the login only while the profile's Social accounts list
+# https://discord.com/users/<id>. It is added on that Discord account's
+# word, said from it in magpie's server, which shows its id; each name is
+# checked as contributors-same.txt's are.
+ZhouYimingsjtu dreamfarer-space  # said on X, 11-28
+elis_pina LoveEcho1145           # said on X, 11-28 (their issues #6582, #6584)
+zysicyj zysicyj                  # said on X, 11-29

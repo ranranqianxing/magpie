@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -37,13 +36,19 @@ import (
 // (docs.factory.com/cli/configuration/mcp). Qoder and CodeBuddy, like
 // Claude Code, ask the user to approve a project's server before using
 // it. TRAE CN reads .trae/mcp.json once its Enable Project MCP setting is
-// on (its workbench, 2.3.105403). Antigravity — the app and agy alike —
+// on (its workbench, 2.3.105403). Qwen Code reads .qwen/settings.json's
+// mcpServers as its workspace settings, in the shape of its user-wide
+// file (loadSettings in packages/cli/src/config/settings.ts, QwenLM/
+// qwen-code 0011d3aa). Antigravity — the app and agy alike —
 // reads .agents/mcp_config.json, its workspace customization root's
 // mcp_config.json, in the shape of its user-wide ~/.gemini/config one
 // (agy 1.5.15's embedded docs: "Customization Roots" lists ".agents"
 // relative to the workspace root, and "MCP Servers (mcp_config.json)"
 // among what any root holds; agy 1.5.15 started a server from it, at the
 // project's root and from a folder inside it, jiangnan_ on X).
+// oh-my-pi reads .omp/mcp.json's mcpServers under every profile, regardless
+// of PI_CONFIG_DIR (loadMCPServers in discovery/builtin.ts and docs/mcp-config.md,
+// can1357/oh-my-pi e045d0a1).
 // Each is written in the shape the agent's user-wide file has.
 // DeepSeek Harness has none: its servers are @deepseek-ai/dsh-mcp-client
 // rows in a profile's patch layers (bundles, the profile's and
@@ -60,11 +65,13 @@ var projectMCPFiles = map[string]struct {
 	"opencode":  {"opencode.json", fmtOpenCode},
 	"zcode":     {".zcode/config.json", fmtZCode},
 	"pi":        {".pi/mcp.json", fmtPiNative},
+	"omp":       {".omp/mcp.json", fmtOmp},
 	"qoder":     {".qoder/settings.json", fmtOmp},
 	"qoder-cn":  {".qoder/settings.json", fmtOmp},
 	"codebuddy": {".mcp.json", fmtClaude},
 	"droid":     {".factory/mcp.json", fmtClaude},
 	"trae-cn":   {".trae/mcp.json", fmtTrae},
+	"qwen":      {".qwen/settings.json", fmtQwen},
 	// one file for both, as their user-wide one is
 	"agy":         {".agents/mcp_config.json", fmtAntigravity},
 	"antigravity": {".agents/mcp_config.json", fmtAntigravity},
@@ -151,7 +158,14 @@ func (l *Library) syncProjectMCP(p *Project, hubs map[string]*Server, fail func(
 				continue
 			}
 			if !slices.ContainsFunc(want[rel], func(x *Server) bool { return x.Name == s.Name }) {
-				want[rel] = append(want[rel], through(s, gateway.URL()))
+				// every agent reading this file is given the one line
+				var readers []string
+				for _, o := range p.Servers[name] {
+					if r, _ := p.mcpRel(o); r == rel {
+						readers = append(readers, o)
+					}
+				}
+				want[rel] = append(want[rel], forSerena(through(s, gateway.URL()), readers...))
 			}
 		}
 	}
@@ -168,6 +182,7 @@ func (l *Library) syncProjectMCP(p *Project, hubs map[string]*Server, fail func(
 	}
 	wrote := map[string][]string{}
 	startup := map[string]map[string]float64{}
+	calls := map[string]map[string]float64{}
 	for _, rel := range slices.Sorted(func(yield func(string) bool) {
 		for r := range files {
 			if !yield(r) {
@@ -182,8 +197,8 @@ func (l *Library) syncProjectMCP(p *Project, hubs map[string]*Server, fail func(
 		abs := filepath.Join(p.Dir, filepath.FromSlash(rel))
 		f := &mcpFile{Path: abs, Format: format, NoCmdRefs: rel == projectMCPFiles["droid"].rel}
 		had := p.Wrote[rel]
-		was := p.Startup[rel]
-		now := map[string]float64{}
+		was := func(name string) timesWrote { return wroteOf(p.Startup[rel], p.Calls[rel], name) }
+		now := map[string]timesWrote{}
 		err := p.inside(abs)
 		var entries map[string]map[string]any
 		if err == nil {
@@ -193,8 +208,11 @@ func (l *Library) syncProjectMCP(p *Project, hubs map[string]*Server, fail func(
 			fail("", err)
 			if len(had) > 0 {
 				wrote[rel] = had
-				if was != nil {
-					startup[rel] = was
+				if v := p.Startup[rel]; v != nil {
+					startup[rel] = v
+				}
+				if v := p.Calls[rel]; v != nil {
+					calls[rel] = v
 				}
 			}
 			continue
@@ -210,11 +228,11 @@ func (l *Library) syncProjectMCP(p *Project, hubs map[string]*Server, fail func(
 			if err := f.del(name); err != nil {
 				fail("mcp:"+name, err)
 				mine = append(mine, name)
-				now[name] = was[name]
+				now[name] = was(name)
 			}
 		}
 		for _, s := range want[rel] {
-			s := wroteStartup(f.withCmdVars(s), was[s.Name])
+			s := withWrote(f.withCmdVars(s), was(s.Name))
 			old := entries[s.Name]
 			if old != nil && !slices.Contains(had, s.Name) {
 				fail("mcp:"+s.Name, fmt.Errorf("%s has a server called %s already that isn't magpie's: it's left as it is", rel, s.Name))
@@ -223,7 +241,7 @@ func (l *Library) syncProjectMCP(p *Project, hubs map[string]*Server, fail func(
 			if old != nil {
 				if cur, ok := f.current(s.Name, old, s); ok && cur.same(s) && !f.behind(s, old) {
 					mine = append(mine, s.Name)
-					now[s.Name] = f.startupWritten(s, old)
+					now[s.Name] = f.written(s, old)
 					continue
 				}
 			}
@@ -240,17 +258,21 @@ func (l *Library) syncProjectMCP(p *Project, hubs map[string]*Server, fail func(
 				fail("mcp:"+s.Name, err)
 				if old != nil {
 					mine = append(mine, s.Name)
-					now[s.Name] = was[s.Name]
+					now[s.Name] = was(s.Name)
 				}
 				continue
 			}
 			mine = append(mine, s.Name)
-			now[s.Name] = f.startupWritten(s, old)
+			now[s.Name] = f.written(s, old)
 		}
 		sort.Strings(mine)
-		maps.DeleteFunc(now, func(_ string, v float64) bool { return v == 0 })
-		if len(now) > 0 {
-			startup[rel] = now
+		if st, c := splitWrote(now); st != nil || c != nil {
+			if st != nil {
+				startup[rel] = st
+			}
+			if c != nil {
+				calls[rel] = c
+			}
 		}
 		if len(mine) > 0 {
 			wrote[rel] = mine
@@ -282,6 +304,10 @@ func (l *Library) syncProjectMCP(p *Project, hubs map[string]*Server, fail func(
 		startup = nil
 	}
 	p.Startup = startup
+	if len(calls) == 0 {
+		calls = nil
+	}
+	p.Calls = calls
 	sort.Strings(p.MadeFiles)
 }
 

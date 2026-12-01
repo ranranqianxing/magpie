@@ -97,7 +97,7 @@ func RestoreGroups(gs []Group) error {
 // from another computer: one not among them goes, one that came without
 // keys keeps the keys it has here, and an access key or balance token it
 // came without is kept too (KeepSecrets). Which account an agent is kept
-// signed in to (KeepLogin, KeepLoginAs, SwitchOnly), whether its app is
+// signed in to (KeepLogin, KeepLoginAs, SwitchOnly, AutoSwitch), whether its app is
 // restarted to follow (RestartApp), and whether a Remote magpie that is
 // this magpie is used anyway (KeepSelf), is this computer's own:
 // one person signs in to a personal account at home and a work account at
@@ -137,13 +137,15 @@ func mirror(ps []Provider, gs []Group, settingsHere bool) error {
 		if h, ok := here[p.ID]; ok {
 			p = KeepSecrets(p, h, p.Key == "" && len(p.Keys) == 0)
 			p.KeepLogin, p.KeepLoginAs, p.SwitchOnly, p.RestartApp = h.KeepLogin, h.KeepLoginAs, h.SwitchOnly, h.RestartApp
-			p.KeepSelf = h.KeepSelf
+			p.KeepSelf, p.AutoSwitch = h.KeepSelf, h.AutoSwitch
 			if settingsHere {
 				p = WithSettingsOf(p, h)
 			}
 		} else {
 			p.KeepLoginAs = "" // an account signed in on the other computer
 			p.KeepSelf = false // kept on the other computer, of a magpie that isn't this one
+			// agy's sign-in here is switched by itself only on a word given here
+			p.AutoSwitch = false
 		}
 		out = append(out, p)
 	}
@@ -153,8 +155,20 @@ func mirror(ps []Provider, gs []Group, settingsHere bool) error {
 		}
 	}
 	f.Providers = out
+	before := f.Groups
 	f.Groups = slices.DeleteFunc(slices.Clone(gs), func(g Group) bool { return g.ID == "" || g.ID != GroupSlug(g.ID) })
-	return store(f)
+	if err := store(f); err != nil {
+		return err
+	}
+	// the groups the other computer doesn't have are gone here too
+	var gone []string
+	for _, g := range before {
+		if !g.Hidden && !slices.ContainsFunc(f.Groups, func(n Group) bool { return n.ID == g.ID && !n.Hidden }) {
+			gone = append(gone, g.ID)
+		}
+	}
+	groupsGone(gone)
+	return nil
 }
 
 // Carried is the plugins a backup or a sync carries: those added from npm
@@ -162,10 +176,16 @@ func mirror(ps []Provider, gs []Group, settingsHere bool) error {
 // without keys, those whose names look like a key are left out, as a
 // provider's secret headers are. A plugin added from a file or folder is
 // this computer's alone, and a plugin's sign-ins (plugin-auth.json) stay
-// here, as a subscription's do.
-func Carried(keys bool) []plugin.Entry {
+// here, as a subscription's do. A list that can't be read is an error:
+// carried as none, a sync takes every plugin away on the other side, and
+// a backup put back has none to install.
+func Carried(keys bool) ([]plugin.Entry, error) {
+	l, err := plugin.LoadNow()
+	if err != nil {
+		return nil, err
+	}
 	var out []plugin.Entry
-	for _, e := range plugin.Load().Plugins {
+	for _, e := range l.Plugins {
 		if plugin.IsPath(e.Spec) {
 			continue
 		}
@@ -174,7 +194,7 @@ func Carried(keys bool) []plugin.Entry {
 		}
 		out = append(out, e)
 	}
-	return out
+	return out, nil
 }
 
 // withoutSecretOptions is opts without the values whose names look like a
@@ -236,7 +256,7 @@ func AddPlugins(ctx context.Context, es []plugin.Entry) (added []string, failed 
 			if failed == nil {
 				failed = map[string]error{}
 			}
-			failed[e.Spec] = err
+			failed[plugin.WithoutUser(e.Spec)] = err
 			continue
 		}
 		added = append(added, e.Spec)

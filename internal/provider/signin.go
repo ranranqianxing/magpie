@@ -23,14 +23,14 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/yetone/magpie/internal/netproxy"
+	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/redact"
 	"github.com/yetone/magpie/internal/settings"
 )
@@ -357,7 +357,7 @@ func (s *signInFlow) begin() error {
 		// doesn't stop the sign-in: the page the browser ends on has the
 		// code in its address, and that address pasted finishes it (#1782)
 		if ln, err = listenCodexCallback(); err != nil {
-			blocked = callbackBlocked(err, runtime.GOOS)
+			blocked = callbackBlocked(err)
 		}
 		_, port, _ := net.SplitHostPort(codexCallbackAddr)
 		s.redirect = "http://localhost:" + port + "/auth/callback"
@@ -432,13 +432,10 @@ func (s *signInFlow) begin() error {
 }
 
 // callbackBlocked names why a callback port couldn't be listened on, as
-// SignInState.CallbackBlocked says it. Windows refuses a port in a range it
-// has excluded for Hyper-V, WSL or Docker with WSAEACCES (10013), though no
-// program has it ("netsh interface ipv4 show excludedportrange
-// protocol=tcp" lists the ranges).
-func callbackBlocked(err error, goos string) string {
-	var errno syscall.Errno
-	if goos == "windows" && errors.As(err, &errno) && errno == 10013 {
+// SignInState.CallbackBlocked says it: a port Windows reserves for
+// Hyper-V, WSL or Docker (proc.PortReserved), or one another program has.
+func callbackBlocked(err error) string {
+	if proc.PortReserved(err) {
 		return "reserved"
 	}
 	return "busy"
@@ -906,7 +903,20 @@ func addLogin(l savedLogin) (using bool, err error) { return addLoginNamed(&l) }
 // by: a second workspace of one email is "email · workspace" (codexName),
 // and what a sign-in does next by the account's name (the proxy picked
 // for it, @zzstar101 on X) is done to it, not to the first workspace.
-func addLoginNamed(in *savedLogin) (using bool, err error) {
+func addLoginNamed(in *savedLogin) (using bool, err error) { return addLoginAs(in, false) }
+
+// addImportedLogin is addLogin for a sign-in brought in from a file
+// (login_import.go). For an account magpie has already it is only the
+// account's new credential (xjdata on X: an outside tool signs in to it
+// again and hands magpie the new auth.json): the account stays on or off
+// and paused or not as the user left it, and the agent stays signed in to
+// the account it was. Its name, so its proxy and other settings, and its
+// id are kept as for any sign-in anew.
+func addImportedLogin(l savedLogin) (using bool, err error) { return addLoginAs(&l, true) }
+
+// addLoginAs is addLoginNamed; update keeps an account magpie has as it
+// was but for its credential (addImportedLogin).
+func addLoginAs(in *savedLogin, update bool) (using bool, err error) {
 	l := *in
 	defer func() { // under the name it is kept by (codexName), once loginsMu is let go
 		if err == nil {
@@ -931,6 +941,15 @@ func addLoginNamed(in *savedLogin) (using bool, err error) {
 	ls := readLogins()
 	l.User = codexName(ls, l)
 	using = !signedIn || sameLogin(live, l)
+	var had *savedLogin
+	if i := slices.IndexFunc(ls, func(x savedLogin) bool { return sameLogin(x, l) }); update && i >= 0 {
+		had = &savedLogin{On: ls[i].On, Paused: ls[i].Paused}
+	}
+	if had != nil {
+		// an account kept beside the agent's own stays so: the agent is
+		// signed in to it only when it was already
+		using = signedIn && sameLogin(live, l)
+	}
 	if l.Agent == "claude" && claudeSetupToken(l.Auth) != "" {
 		// Claude Code itself can't be signed in to a setup-token: the
 		// account is magpie's alone, its own sign-in left as it is
@@ -973,6 +992,11 @@ func addLoginNamed(in *savedLogin) (using bool, err error) {
 	// a second account is in use beside the first straight away, as a
 	// second key is: it takes over when the first runs out
 	l.On = !using
+	if had != nil {
+		// as the user left it: one they turned off isn't turned on again
+		l.On = !using && had.On
+		l.Paused = had.Paused
+	}
 	// the credential is stored first: a keychain write that fails (the
 	// login keychain out of reach over ssh, #4563) leaves logins.json as
 	// it was, the account not kept, so signing in again or importing the

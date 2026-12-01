@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -377,6 +378,45 @@ func TestFirewallTurnedAway(t *testing.T) {
 	}
 }
 
+// An authorization server whose issuer carries a path and serves metadata
+// by appending /.well-known/oauth-authorization-server (while root
+// /.well-known/ paths return an SPA HTML page) is still discovered as a
+// fallback after RFC 8414's path-inserted URLs
+func TestSignInPathAppendedASMetadata(t *testing.T) {
+	home(t)
+	f := mcpauthtest.New(t)
+	f.PathAppendMetadata = true
+	f.InvalidPathMetadata = true
+	f.SignIn(t, "path-append")
+	if f.Exchanged != 1 {
+		t.Fatalf("exchanged %d", f.Exchanged)
+	}
+	if r, ok := mcpauth.Get("path-append"); !ok || r.Access == "" || r.TokenURL != f.Server.URL+"/oauth/token" {
+		t.Fatalf("record = %+v", r)
+	}
+	want := []string{
+		"/.well-known/oauth-authorization-server/oauth",
+		"/.well-known/openid-configuration/oauth",
+		"/oauth/.well-known/openid-configuration",
+		"/oauth/.well-known/oauth-authorization-server",
+	}
+	if !slices.Equal(f.MetadataPaths, want) {
+		t.Fatalf("metadata paths = %v, want %v", f.MetadataPaths, want)
+	}
+}
+
+// Metadata from separate candidates must not be combined into one response
+func TestSignInPathAppendedASMetadataDoesNotCombineCandidates(t *testing.T) {
+	home(t)
+	f := mcpauthtest.New(t)
+	f.PathAppendMetadata = true
+	f.SplitPathMetadata = true
+	f.SignIn(t, "path-append-split")
+	if r, ok := mcpauth.Get("path-append-split"); !ok || r.Access == "" || r.TokenURL != f.Server.URL+"/oauth/token" {
+		t.Fatalf("record = %+v", r)
+	}
+}
+
 // A sign-in can be finished by pasting the address the browser was sent
 // back to, for a magpie the browser can't reach (magpie on a server, in
 // Docker, the page open on another machine): the loopback callback never
@@ -470,5 +510,57 @@ func TestPastedCallbackRejectsStrangers(t *testing.T) {
 	}
 	if got, _ := mcpauth.Progress(st.ID); got.State != "done" {
 		t.Fatalf("state %s after the own address was pasted", got.State)
+	}
+}
+
+// #7751 (Perfecto23): Google Workspace's MCP servers and Colab's answer
+// initialize and tools/list without a token, and only tools/call with
+// 401. Signing in reads the server's RFC 9728 metadata at the path-aware
+// URL, not the tool's own one the 401 names (its resource is the origin
+// and its scope narrower), and a server answering 2xx with no metadata
+// still has nothing to sign in to.
+func TestSignInWhenOnlyToolCallsAsk(t *testing.T) {
+	home(t)
+	f := mcpauthtest.New(t)
+	f.OpenInitialize = true
+	st, err := mcpauth.Start(t.Context(), "gcal", f.URL)
+	if err != nil {
+		t.Fatalf("initialize answered 200: %v", err)
+	}
+	u, _ := url.Parse(st.URL)
+	if q := u.Query(); q.Get("resource") != f.URL || q.Get("scope") != "read write" {
+		t.Fatalf("sign-in page %s: want the server's resource %s and scope", st.URL, f.URL)
+	}
+	resp, err := http.Get(st.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if got, _ := mcpauth.Progress(st.ID); got.State != "done" {
+		t.Fatalf("sign-in %s: %s", got.State, got.Error)
+	}
+	r, ok := mcpauth.Get("gcal")
+	if !ok || r.Access == "" || r.Refresh == "" || r.Resource != f.URL || r.Scope != "read write" {
+		t.Fatalf("record = %+v (ok=%v)", r, ok)
+	}
+	// the token is one the server takes on tools/call
+	req, _ := http.NewRequest(http.MethodPost, f.URL, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_calendars"}}`))
+	req.Header.Set("Authorization", "Bearer "+r.Access)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("tools/call with the token: %d", resp.StatusCode)
+	}
+
+	g := mcpauthtest.New(t)
+	g.OpenInitialize = true
+	g.NoMetadata = true
+	if _, err := mcpauth.Start(t.Context(), "open", g.URL); !errors.Is(err, mcpauth.ErrNoSignIn) {
+		t.Fatalf("200 and no metadata: %v, want ErrNoSignIn", err)
 	}
 }

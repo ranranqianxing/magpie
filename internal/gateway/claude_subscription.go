@@ -1978,6 +1978,13 @@ func claudeNotTUIWhy(req *Request, binary claudeCLI) string {
 	return "the interactive mode can't run here"
 }
 
+// claudeTUIErrLead begins every claudeTUIErr message: a local refusal or
+// startup failure of Claude Code's interactive mode, never an upstream
+// quota, credit, or rate-limit refusal even when the quoted TUI screen
+// mentions a usage limit (e.g. Claude Code's cold-resume dialog naming
+// the 5-hour usage limit).
+const claudeTUIErrLead = "Claude Code's interactive mode, on in Settings"
+
 // claudeTUIErr is the error a request gets that Claude Code's interactive
 // mode can't take, or didn't start for: it never falls back to -p, which
 // the plan counts as another client's request and which starts without
@@ -1986,7 +1993,7 @@ func claudeTUIErr(why string) error {
 	// the settings come first: "Models" close before the error's
 	// "invalid_request_error" read as a model the account doesn't serve
 	// (provider.ModelUnserved), and the next account was asked
-	return fmt.Errorf("Claude Code's interactive mode, on in Settings › Models › Replies, can't answer this request (%s), and magpie never runs it as claude -p instead; turned off there, every request runs as -p", why)
+	return fmt.Errorf(claudeTUIErrLead+" › Models › Replies, can't answer this request (%s), and magpie never runs it as claude -p instead; turned off there, every request runs as -p", why)
 }
 
 // tuiRefusal is a request the interactive mode refuses for what it asks,
@@ -2006,7 +2013,19 @@ func (r *subscriptionRun) cliControl(request map[string]any) error {
 
 // cliControlWithin is cliControl, answered within wait, while ctx lasts.
 func (r *subscriptionRun) cliControlWithin(ctx context.Context, request map[string]any, wait time.Duration) error {
-	id := randomToken()
+	reply, err := r.control(ctx, randomToken(), request, wait)
+	if err != nil {
+		return err
+	}
+	if reply.Subtype != "success" {
+		return fmt.Errorf("Claude settings: %s", reply.Error)
+	}
+	return nil
+}
+
+// control asks request of Claude Code, as id, and is its answer, within
+// wait while ctx lasts.
+func (r *subscriptionRun) control(ctx context.Context, id string, request map[string]any, wait time.Duration) (controlReply, error) {
 	ch := make(chan controlReply, 1)
 	// one that ended says how, and the last it wrote to stderr: "Claude
 	// Code ended" alone left the user nothing to act on
@@ -2014,7 +2033,7 @@ func (r *subscriptionRun) cliControlWithin(ctx context.Context, request map[stri
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		return r.endedBefore(what)
+		return controlReply{}, r.endedBefore(what)
 	}
 	if r.controls == nil {
 		r.controls = map[string]chan controlReply{}
@@ -2028,23 +2047,20 @@ func (r *subscriptionRun) cliControlWithin(ctx context.Context, request map[stri
 	}()
 	line, _ := json.Marshal(map[string]any{"type": "control_request", "request_id": id, "request": request})
 	if err := r.tell(line); err != nil {
-		return err
+		return controlReply{}, err
 	}
 	t := time.NewTimer(wait)
 	defer t.Stop()
 	select {
 	case reply, ok := <-ch:
 		if !ok {
-			return r.endedBefore(what)
+			return controlReply{}, r.endedBefore(what)
 		}
-		if reply.Subtype != "success" {
-			return fmt.Errorf("Claude settings: %s", reply.Error)
-		}
-		return nil
+		return reply, nil
 	case <-ctx.Done():
-		return ctx.Err()
+		return controlReply{}, ctx.Err()
 	case <-t.C:
-		return &controlUnanswered{fmt.Sprintf("%s in %s", what, wait)}
+		return controlReply{}, &controlUnanswered{fmt.Sprintf("%s in %s", what, wait)}
 	}
 }
 
@@ -3751,6 +3767,9 @@ type controlReply struct {
 	Error     string `json:"error"`
 	Response  struct {
 		Rewound bool `json:"rewound"`
+		// the interactive mode's screen, row by row, answering a look at
+		// it (claudetui.ScreenRequest)
+		Rows []string `json:"rows"`
 	} `json:"response"`
 }
 
@@ -3849,6 +3868,14 @@ func (r *subscriptionRun) rewind(turn string) error {
 	case <-t.C:
 		return errors.New("Claude Code did not answer in " + rewindLongest.String())
 	}
+}
+
+// looked says a control_response answers a look at the screen (screen).
+func looked(raw json.RawMessage) bool {
+	var reply struct {
+		RequestID string `json:"request_id"`
+	}
+	return json.Unmarshal(raw, &reply) == nil && strings.HasPrefix(reply.RequestID, screenPrefix)
 }
 
 // answered hands a control_response to the request waiting on it.
@@ -4404,12 +4431,13 @@ var claudeToolWaitVars = []string{"CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0", "CLAUD
 type lockedWriter struct{ run *subscriptionRun }
 
 func (w *lockedWriter) Write(p []byte) (int, error) {
-	// the interactive mode's helper says on its own line why it ended
-	// (claudetui.Run)
+	// the interactive mode's helper says on its own line why it ended,
+	// then Claude Code's screen row by row (claudetui.Run): the user's
+	// folders and secrets taken out (logSafe), as a one-off run's are
 	if bodyHas(p, "claude-tui: ") {
 		for _, l := range strings.Split(string(p), "\n") {
 			if why, ok := strings.CutPrefix(l, "claude-tui: "); ok {
-				log.Printf("claude: %s", why)
+				log.Printf("claude: %s", logSafe(why))
 			}
 		}
 	}
@@ -4870,6 +4898,12 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 			} `json:"event"`
 		}
 		if json.Unmarshal(b, &envelope) != nil {
+			return
+		}
+		if envelope.Type == "control_response" && looked(envelope.Response) {
+			// a look at the screen (screen) comes at any time, and is
+			// no message's end: one told in whole messages goes on
+			r.answered(envelope.Response)
 			return
 		}
 		var whole struct {
@@ -7558,7 +7592,7 @@ func (s *Server) serveSubscription(w http.ResponseWriter, r *http.Request, from 
 func bridgeRequest(r *http.Request, from provider.Protocol, name string, body []byte) (req *Request, err error) {
 	// Claude Code's advisor, run by magpie: the run's agent has no server
 	// tools (advisor_serve.go)
-	advised := name == "Claude Code" && advisedInBridge(from, body)
+	advised := name == "Claude Code" && advisedInBridge(r, from, body)
 	parse := parse
 	if advised {
 		parse = func(from provider.Protocol, body []byte) (*Request, error) {
@@ -7586,6 +7620,9 @@ func bridgeRequest(r *http.Request, from provider.Protocol, name string, body []
 		}
 	} else {
 		req, err = parse(from, body)
+	}
+	if err == nil && req.Advisor != "" {
+		req.Advisor = advisorNamed(r, req.Advisor)
 	}
 	return req, err
 }
@@ -7722,9 +7759,6 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 	if run != nil && run.lean != req.leanPrompt {
 		run, how = nil, "system prompt mode changed"
 	}
-	if run != nil && !run.claimResume() {
-		run, how = nil, answeredElsewhere
-	}
 	// Tool-call IDs find the process that made them, independently of the
 	// account routing selected. Continuing a different owner's process would
 	// spend its quota and report its reply or limit against the chosen account.
@@ -7732,10 +7766,26 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 	// the exception: its run's Claude Code puts the account's profile in
 	// Claude Code's config, so its tool results come back on the same
 	// sign-in named by its email, and the run goes on under that name.
-	if run != nil && run.owned() != owner && !run.takeNamedOwner(owner) {
+	if run != nil {
 		was := run.owned()
-		run.abort()
-		run, how = nil, accountChanged+": the run was on "+ownerSaid(was)+", this request goes to "+ownerSaid(owner)
+		switch {
+		case was != owner && !run.takeNamedOwner(owner):
+			// The run is not claimed for another account's request: a
+			// fork sub-agent routed to another account answers its lead's
+			// calls too, and the lead's own results still come on the
+			// run's account. Ending the run here ended the lead's turn
+			// mid-way, and its results were told whole to a new run
+			// (recih, #7852); it goes on waiting, as it does for a fork on
+			// its own account. The same login moved between Claude Code's
+			// home and a saved one is the run's own caller, whose old
+			// process (in a home that now reads another sign-in) is let go.
+			if strings.TrimSuffix(was, "\x00"+ownHome) == strings.TrimSuffix(owner, "\x00"+ownHome) && run.claimResume() {
+				run.abort()
+			}
+			run, how = nil, accountChanged+": the run was on "+ownerSaid(was)+", this request goes to "+ownerSaid(owner)
+		case !run.claimResume():
+			run, how = nil, answeredElsewhere
+		}
 	}
 	// the request's conversation was rewritten since the run's last reply —
 	// the client's own, as Pi does compacting it mid-turn, or another
@@ -7975,6 +8025,11 @@ func bridgeFailed(name, msg string, status int) (int, string) {
 	switch {
 	case status >= 400:
 		return status, msg
+	case strings.Contains(msg, claudeTUIErrLead):
+		// magpie's own TUI refusal/startup error: words quoted from the
+		// screen (e.g. a resume dialog's "5-hour usage limit") must not
+		// turn it into a 429 quota error or 403/400 refusal
+		return 502, msg
 	case quotaSaid(msg):
 		return 429, msg
 	case name == "Claude Code" && claudeOffWords.MatchString(msg):
@@ -8336,6 +8391,9 @@ func relayFailing(w http.ResponseWriter, r *http.Request, from provider.Protocol
 				return
 			case KError:
 				failed = ev.Text
+				// A keepalive may already have sent the 200. Carry the
+				// retryable status in the error's text as streamError does.
+				ev.Text = saysPassing(ev.Status, ev.Text)
 			case KStart, KUsage:
 				usage.add(ev.Usage)
 				usage.add(Usage{Served: ev.Model, RequestID: ev.RequestID})

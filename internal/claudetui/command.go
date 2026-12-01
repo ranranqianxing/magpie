@@ -49,6 +49,13 @@ const Unanswered = ", not answered in "
 // told the whole conversation: the bridge tries one again only on this.
 const EndedEarly = "Claude Code ended before it showed its prompt"
 
+// ScreenRequest is the control request that asks the helper for Claude
+// Code's screen as it stands (#8075): answered at once, while Claude Code
+// starts and while a message is pasted too, with the rows in its
+// response's "rows" (tuidrive.Term.Screen). It only reads the screen:
+// nothing is typed.
+const ScreenRequest = "magpie_screen"
+
 // WSLEnv holds, as JSON (WSL), how to run a Claude Code that is in a WSL
 // distro: the helper, on Windows, runs wsl.exe in its pseudo console.
 const WSLEnv = "MAGPIE_CLAUDE_TUI_WSL"
@@ -69,7 +76,7 @@ type WSL struct {
 }
 
 // MCPCommand is the hidden subcommand of magpie's tool server, the MCP
-// server a run's --mcp-config names "magpie" (claudebridge.RunMCP). Its
+// server a run's --mcp-config names "magpie" (tuitools.RunMCP). Its
 // arguments are the callback's file, the tools' file and, for the
 // interactive mode, a file it writes once Claude Code has listed its
 // tools: the first message waits for it (MinhuWang on X: a first message

@@ -117,10 +117,12 @@ function serve(lang, sum, asked, opts = {}) {
     }
     if (url.pathname === "/api/masking/sent") {
       asked.push("sent " + url.searchParams.get("key"));
+      if (opts.readFailed) return route.fulfill({ status: 503, body: "temporarily unavailable" });
       const body = opts.sent ? opts.sent[url.searchParams.get("key")] : url.searchParams.get("key") === K2 && SENT;
       return body ? json({ body }) : route.fulfill({ status: 404, body: "404 page not found" });
     }
     if (url.pathname === "/api/masking/values") {
+      if (opts.readFailed) return route.fulfill({ status: 503, body: "temporarily unavailable" });
       const known = { [KEY]: SECRET, [MAIL]: ADDR, ...opts.known };
       const ps = JSON.parse(req.postData()).ps;
       asked.push("values " + ps.join(","));
@@ -548,6 +550,49 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
   }
 }
 
+// #4045 (shensmart on Discord): without the request's text, Original and
+// Side by side can't be had, and each says why as its title, the same
+// words the line under the choices says once. A read that failed is said
+// as such, not as a restart; values still in memory bring Original back.
+for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) for (const width of lang === "en" ? [420, 1100] : [420]) {
+    test(`${engine} ${lang} ${width}px: Original and Side by side, when they can't be had, say why`, async (t) => {
+      const opts = { records: [records[2]], sent: {}, known: {} };
+      const { browser, page, errors } = await open(engine, lang, width, summary, "?view=masking&key=" + K1, opts);
+      t.after(() => browser.close());
+      const content = page.locator("#maskOne .msk-content");
+      const said = {};
+      for (const why of ["missing", "failed"]) {
+        if (why === "failed") { opts.readFailed = true; await page.goto("http://magpie.test/?view=masking&key=" + K1); }
+        const off = content.locator(".segs button:disabled");
+        await off.first().waitFor();
+        assert.equal(await off.count(), 2, why + ": only what the vendor saw can be picked");
+        const gone = content.locator(".msk-gone");
+        assert.equal(await gone.count(), 1, why + ": one line says why");
+        said[why] = (await gone.innerText()).trim();
+        for (const b of await off.all()) assert.equal(await b.getAttribute("title"), said[why], why + ": the choice's title says what the line says");
+        assert.deepEqual(await wide(page), { page: false, over: [] });
+        await untranslated(page, lang);
+        await shot(page, `unavailable-${engine}-${lang}-${width}-${why}`);
+      }
+      assert.notEqual(said.failed, said.missing, "a failed read is said as a restart");
+      if (lang === "en") {
+        assert.match(said.missing, /restarted/);
+        assert.match(said.failed, /couldn't read/);
+        assert.doesNotMatch(said.failed, /restart/);
+      }
+      opts.readFailed = false;
+      opts.known[NAME] = "Ann";
+      await page.goto("http://magpie.test/?view=masking&key=" + K1);
+      await content.locator(".msk-msg").first().waitFor();
+      assert.equal(await content.locator(".segs button:disabled").count(), 0, "values in memory still give Original");
+      await content.locator(".segs button").first().click();
+      assert.match(await content.locator(".msk-msg .msk-text").first().innerText(), /Ann/);
+      assert.deepEqual(errors, []);
+    });
+  }
+}
+
 // Clear records… deletes what masking kept, after a confirm (maxyou2090:
 // strict masking had kept many records): Cancel sends nothing, Clear posts
 // once and the page reads again to nothing; a failed clear says why and
@@ -556,8 +601,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 // card says it was checked all the same, its requests counted, as the
 // list does once it is picked (eiyuuzaki2333 on X: Pi's calls on the
 // Gateway page, only dsh's on this one); one sent as written to a model
-// set to go unmasked says so
-const piChecked = (d) => ({ ...summary(d), checked: [{ name: "pi", looked: 128, masked: 0, whole: 3 }, { name: "claude", looked: 40, masked: 8 }, { name: "other", looked: 2, masked: 0 }] });
+// set to go unmasked says so, and turns the local model hadn't read in
+// time, masked by the rules alone, say that (plugins#1749)
+const piChecked = (d) => ({ ...summary(d), checked: [{ name: "pi", looked: 128, masked: 0, whole: 3 }, { name: "claude", looked: 40, masked: 8, rules: 5 }, { name: "other", looked: 2, masked: 0 }] });
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
   for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) {
     for (const width of lang === "en" ? [1100, 640] : [640]) {
@@ -574,9 +620,14 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.match(says, /3/);
         if (lang === "en") {
           assert.equal(says, "128 checked · none to mask · 3 sent as written");
-          assert.equal(await chips.nth(1).locator(".ct").innerText(), "40 checked · 8 masked");
+          assert.equal(await chips.nth(1).locator(".ct").innerText(), "40 checked · 8 masked · 5 by the rules alone");
+          assert.equal(await chips.nth(1).getAttribute("title"), "The local model hadn't read these when their wait ran out, so the rules masked them alone");
           assert.equal(await chips.nth(2).locator(".nm").innerText(), "Other");
-        } else for (const w of ["checked", "none to mask", "sent as written", "Other"]) assert(!(await page.locator("#maskCard .msk-checked").innerText()).includes(w), `${w} left in English`);
+        } else {
+          for (const w of ["checked", "none to mask", "sent as written", "by the rules alone", "Other"]) assert(!(await page.locator("#maskCard .msk-checked").innerText()).includes(w), `${w} left in English`);
+          assert(!/local model|rules/.test(await chips.nth(1).getAttribute("title")), "the title left in English");
+        }
+        assert.equal(await chips.nth(0).getAttribute("title"), null, "a chip with nothing masked by the rules alone has no title");
         assert(await chips.nth(2).isDisabled(), "requests no agent was named for have no records to list");
         assert.deepEqual(await wide(page), { page: false, over: [] });
         await shot(page, `checked-${engine}-${lang}-${width}`);

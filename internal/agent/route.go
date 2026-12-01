@@ -90,7 +90,7 @@ func sameList(a, b []Option) bool {
 func sameOption(a, b Option) bool {
 	return a.Value == b.Value && a.Label == b.Label && a.Note == b.Note && a.Icon == b.Icon &&
 		slices.Equal(a.Icons, b.Icons) && a.Group == b.Group && a.GroupIcon == b.GroupIcon &&
-		a.Ref == b.Ref && a.Free == b.Free && a.Zero == b.Zero && a.Rate == b.Rate && a.RateWas == b.RateWas &&
+		a.Ref == b.Ref && a.Free == b.Free && a.Zero == b.Zero && a.Rate == b.Rate && a.RateWas == b.RateWas && a.Tag == b.Tag &&
 		a.Context == b.Context && a.Takes == b.Takes && a.Direct == b.Direct && a.Via == b.Via &&
 		a.Same == b.Same && a.Served == b.Served && a.Alias == b.Alias && a.FastFor == b.FastFor &&
 		a.Fast == b.Fast && a.OwnFast == b.OwnFast && a.UltraOK == b.UltraOK && a.Ultra == b.Ultra &&
@@ -107,7 +107,12 @@ var builtOptions stampedLists[Option]
 // buildVia is viaMagpie built afresh.
 func buildVia(agent, prefix string) []Option {
 	var out, groups []Option
-	shown, _ := provider.CatalogFor(agent)
+	agent, shown := catalogShown(agent)
+	// each provider's models the newest release first, unless the user put
+	// the agent's models in an order of their own (elis_pina on X: a model
+	// added late listed before the newer ones). CatalogFor itself stays in
+	// the catalog's order: what fits an agent's own menu cap comes from it
+	shown = provider.PickOrder(agent, shown)
 	// own: whether a provider is the account the agent is signed in to,
 	// asked once a provider (OwnPaused reads the saved logins); a plugin's
 	// for the agent's own vendor (Grok moved onto its plugin) is when it
@@ -161,7 +166,7 @@ func buildVia(agent, prefix string) []Option {
 			note = firstUser(*e.Provider) + " · via magpie"
 		}
 		o := Option{Value: prefix + e.ID, Label: e.Name, Note: note,
-			Icon: e.Provider.Icon, Group: e.Provider.Name, Ref: e.ID, Free: e.Free, Rate: e.Rate, RateWas: e.RateWas, Context: e.Context, own: own[e.Provider.ID],
+			Icon: e.Provider.Icon, Group: e.Provider.Name, Ref: e.ID, Free: e.Free, Rate: e.Rate, RateWas: e.RateWas, Tag: e.Tag, Context: e.Context, own: own[e.Provider.ID],
 			sub: e.Provider.Account != nil && (e.Provider.Account.Agent != "claude" || agent == "claude")}
 		if !e.Free {
 			o.Zero = e.Provider.PricedFree(set, e.Model)
@@ -186,7 +191,7 @@ func buildVia(agent, prefix string) []Option {
 // by, by id: provider.Labels, which follows the Provider in model names
 // setting, where an Option's Label is the name alone for magpie's picker.
 func listLabels(agent string) map[string]string {
-	shown, _ := provider.CatalogFor(agent)
+	agent, shown := catalogShown(agent)
 	labels := provider.LabelsFor(agent, shown)
 	out := make(map[string]string, len(shown))
 	for i, e := range shown {
@@ -366,7 +371,7 @@ func buildModels(agent string) []catalog.Model {
 	// dsh's round at every start built them for each of hundreds
 	defer provider.Hold()()
 	var out []catalog.Model
-	shown, _ := provider.CatalogFor(agent)
+	agent, shown := catalogShown(agent)
 	labels := provider.LabelsFor(agent, shown)
 	// a model magpie describes images to takes them (provider.Described)
 	seen := describedNow()

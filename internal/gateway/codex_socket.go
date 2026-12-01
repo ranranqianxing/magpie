@@ -214,7 +214,7 @@ func (t codexSocket) overSocket(req *http.Request, shun, relay bool) (*http.Resp
 	}
 	body, ok := codexSocketMessage(req)
 	copilot := provider.CopilotSocketTurn(req)
-	if !ok || (copilot && !provider.CopilotSocketModel(gjson.GetBytes(body, "model").String())) {
+	if !ok || (copilot && !provider.CopilotSocketModel(topGet(body, "model").String())) {
 		return viaHTTP()
 	}
 	create := codexCreate
@@ -318,7 +318,7 @@ func codexSocketMessage(req *http.Request) ([]byte, bool) {
 	if len(body) < 2 || body[0] != '{' || !gjson.ValidBytes(body) {
 		return nil, false
 	}
-	if !gjson.GetBytes(body, "stream").Bool() || gjson.GetBytes(body, "type").Exists() {
+	if !topGet(body, "stream").Bool() || topGet(body, "type").Exists() {
 		return nil, false
 	}
 	// what Codex says in a header over HTTP and in client_metadata here
@@ -372,7 +372,7 @@ func copilotCreate(body []byte, initiator string) []byte {
 // withoutClientMetadata is body with key gone from its client_metadata,
 // every other byte as it was, and body itself when it has no such key.
 func withoutClientMetadata(body []byte, key string) []byte {
-	cm := gjson.GetBytes(body, "client_metadata")
+	cm := topGet(body, "client_metadata")
 	if !cm.IsObject() || cm.Index <= 0 || !cm.Get(gjson.Escape(key)).Exists() {
 		return body
 	}
@@ -394,7 +394,7 @@ func withoutClientMetadata(body []byte, key string) []byte {
 // withClientMetadata is body with meta's keys set in its client_metadata,
 // every other byte as it was.
 func withClientMetadata(body []byte, meta map[string]string) ([]byte, bool) {
-	cm := gjson.GetBytes(body, "client_metadata")
+	cm := topGet(body, "client_metadata")
 	have := map[string]any{}
 	if cm.Exists() && cm.Type != gjson.Null {
 		if !cm.IsObject() || json.Unmarshal([]byte(cm.Raw), &have) != nil {
@@ -465,10 +465,12 @@ func (t codexSocket) socket(req *http.Request, msg []byte, key string, shape *co
 	stop := context.AfterFunc(req.Context(), cancel)
 	timer := time.AfterFunc(codexSocketDial, cancel)
 	u := *req.URL
+	k := &codexKept{key: key, host: u.Host, copilot: copilot, relay: relay, wire: &codexWire{}}
 	c, hs, err := websocket.Dial(ctx, u.String(), &websocket.DialOptions{
-		HTTPClient:      &http.Client{Transport: t.next, CheckRedirect: provider.KeepsCredentials},
+		HTTPClient:      &http.Client{Transport: codexWireTrip{t.next, k.wire}, CheckRedirect: provider.KeepsCredentials},
 		HTTPHeader:      codexSocketHeaders(req, copilot),
 		CompressionMode: websocket.CompressionNoContextTakeover,
+		OnPongReceived:  func(context.Context, []byte) { k.hear() },
 	})
 	stopped := timer.Stop()
 	going := stop()
@@ -520,7 +522,8 @@ func (t codexSocket) socket(req *http.Request, msg []byte, key string, shape *co
 		}
 		header[k] = vs
 	}
-	k := &codexKept{c: c, cancel: cancel, key: key, host: u.Host, header: header, opened: time.Now(), copilot: copilot, relay: relay}
+	k.c, k.cancel, k.header, k.opened = c, cancel, header, time.Now()
+	k.start(ctx)
 	return t.turn(req, k, msg, shape, false, "")
 }
 
@@ -541,16 +544,24 @@ func (t codexSocket) turn(req *http.Request, k *codexKept, msg []byte, shape *co
 		return err
 	}
 	trace := socketTrace(req, reused)
-	if err := k.c.Write(req.Context(), websocket.MessageText, msg); err != nil {
+	k.writing.Store(true)
+	err := k.c.Write(req.Context(), websocket.MessageText, msg)
+	k.writing.Store(false)
+	if err != nil {
 		k.close()
 		return nil, ended(err)
+	}
+	if reused {
+		// it waited since its last turn: a dead one is found now, while
+		// the turn can still go on a new one
+		k.probed()
 	}
 	wroteSocket(req.Context(), len(msg))
 	if trace != nil && trace.WroteRequest != nil {
 		trace.WroteRequest(httptrace.WroteRequestInfo{})
 	}
 	header := k.header.Clone()
-	body := &codexSocketBody{c: k.c, ctx: req.Context(), k: k, shape: shape}
+	body := &codexSocketBody{ctx: req.Context(), k: k, shape: shape}
 	for i := range codexSocketPrelude {
 		frame, err := body.frame()
 		if i == 0 && err == nil && trace != nil && trace.GotFirstResponseByte != nil {
@@ -564,12 +575,12 @@ func (t codexSocket) turn(req *http.Request, k *codexKept, msg []byte, shape *co
 		if frame == nil { // dropped
 			continue
 		}
-		kind := gjson.GetBytes(frame, "type").String()
+		kind := topGet(frame, "type").String()
 		switch kind {
 		case "codex.rate_limits":
 			codexLimitHeaders(header, frame)
 		case "codex.response.metadata":
-			gjson.GetBytes(frame, "headers").ForEach(func(k, v gjson.Result) bool {
+			topGet(frame, "headers").ForEach(func(k, v gjson.Result) bool {
 				if header.Get(k.String()) == "" {
 					header.Set(k.String(), v.String())
 				}
@@ -596,7 +607,7 @@ func (t codexSocket) turn(req *http.Request, k *codexKept, msg []byte, shape *co
 			}
 		}
 		if after != "" && kind != "codex.rate_limits" && kind != "codex.response.metadata" &&
-			(kind != "response.created" || gjson.GetBytes(frame, "response.previous_response_id").String() != after) {
+			(kind != "response.created" || topGet(frame, "response").Get("previous_response_id").String() != after) {
 			// a relay that answers the new input alone as a whole
 			// conversation: nothing has been handed on, and the turn goes
 			// whole on a new socket
@@ -667,13 +678,13 @@ func codexSocketEnded(host string, size int, err error) error {
 // the reply stands for, and true when the turn is to go over HTTP
 // instead; neither for one the stream carries on with.
 func codexSocketError(req *http.Request, header http.Header, frame []byte, copilot bool) (*http.Response, bool) {
-	code := gjson.GetBytes(frame, "error.code").String()
+	code := topGet(frame, "error").Get("code").String()
 	if code == "websocket_connection_limit_reached" {
 		return nil, true
 	}
-	status := int(gjson.GetBytes(frame, "status").Int())
+	status := int(topGet(frame, "status").Int())
 	if status == 0 {
-		status = int(gjson.GetBytes(frame, "status_code").Int())
+		status = int(topGet(frame, "status_code").Int())
 	}
 	if status < 400 || status > 599 {
 		// Copilot's error frames name no status
@@ -691,7 +702,7 @@ func codexSocketError(req *http.Request, header http.Header, frame []byte, copil
 	}
 	h.Set("Content-Type", "application/json")
 	var b []byte
-	if e := gjson.GetBytes(frame, "error"); e.IsObject() {
+	if e := topGet(frame, "error"); e.IsObject() {
 		b = []byte(`{"error":` + e.Raw + `}`)
 	} else {
 		b = frame
@@ -786,7 +797,6 @@ func sseEvent(kind string, frame []byte) []byte {
 
 // codexSocketBody is the socket's frames read as server-sent events.
 type codexSocketBody struct {
-	c      *websocket.Conn
 	ctx    context.Context
 	k      *codexKept
 	shape  *codexTurnShape // nil: the socket isn't kept after the turn
@@ -804,7 +814,7 @@ func (b *codexSocketBody) frame() ([]byte, error) {
 	if b.done {
 		return nil, io.EOF
 	}
-	typ, data, err := b.c.Read(b.ctx)
+	typ, data, err := b.k.next(b.ctx)
 	if err != nil {
 		b.done = true
 		b.k.close()
@@ -820,21 +830,21 @@ func (b *codexSocketBody) frame() ([]byte, error) {
 		return nil, nil
 	}
 	data = bytes.TrimSpace(data)
-	switch gjson.GetBytes(data, "type").String() {
+	switch topGet(data, "type").String() {
 	case "responsesapi.websocket_timing":
 		return nil, nil
 	case "response.output_item.done":
 		if b.shape != nil {
 			if sum, ok := codexReplyItem(data); ok {
 				b.output = append(b.output, sum)
-				b.sealed = append(b.sealed, gjson.GetBytes(data, "item.type").String() == "reasoning")
+				b.sealed = append(b.sealed, topGet(data, "item").Get("type").String() == "reasoning")
 			} else {
 				b.shape = nil
 			}
 		}
 	case "response.completed":
 		b.done = true
-		if id := gjson.GetBytes(data, "response.id").String(); id != "" && b.shape != nil {
+		if id := topGet(data, "response").Get("id").String(); id != "" && b.shape != nil {
 			// kept for the conversation's next turn, which may carry on
 			// from this one
 			b.k.fields, b.k.input = b.shape.fields, b.shape.sums
@@ -869,7 +879,7 @@ func (b *codexSocketBody) Read(p []byte) (int, error) {
 			continue
 		}
 		if frame != nil {
-			b.pending = sseEvent(gjson.GetBytes(frame, "type").String(), frame)
+			b.pending = sseEvent(topGet(frame, "type").String(), frame)
 		}
 	}
 	n := copy(p, b.pending)

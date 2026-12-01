@@ -74,6 +74,26 @@ var biliURLLanes = map[string]biliURLLane{
 		on:  func(a *agent.Agent) bool { return strings.HasPrefix(agent.DshURL(a), biliPrefix) },
 		set: agent.DshThrough,
 	},
+	// PI-Desktop has no plugin of bili's, and its host loads no Pi package
+	// (only extensions in ~/.pi/agent/extensions it was told to trust), so
+	// bili's Pi plugin never reaches it; the base_url of magpie's row in
+	// its providers is an address its Settings edits, and goes through the
+	// prefix (connor_yang on Discord).
+	"pi-desktop": {
+		on:  func(a *agent.Agent) bool { return strings.HasPrefix(agent.PIDesktopURL(a), biliPrefix) },
+		set: agent.PIDesktopThrough,
+	},
+	// Qoder and Qoder CN: only magpie's provider, a BYOK one, takes the
+	// prefix; Qoder's own subscription traffic is encrypted, which bili
+	// can't fold (bili's README, #7884).
+	"qoder": {
+		on:  func(a *agent.Agent) bool { return strings.HasPrefix(agent.QoderURL(a), biliPrefix) },
+		set: agent.QoderThrough,
+	},
+	"qoder-cn": {
+		on:  func(a *agent.Agent) bool { return strings.HasPrefix(agent.QoderURL(a), biliPrefix) },
+		set: agent.QoderThrough,
+	},
 }
 
 // biliServing says bili start answers at biliOrigin: its health is

@@ -270,7 +270,13 @@ func TestGitHubTokenBackup(t *testing.T) {
 // leaves it out, and restoring one keeps the key this machine has.
 func TestBarkKeyBackup(t *testing.T) {
 	home(t)
-	if err := settings.Save(settings.Settings{BarkKey: "bark_local_key", BarkServer: "https://bark.example.com", Theme: "dark"}); err != nil {
+	// and so are a Telegram bot's token and a Discord webhook (gandli on X);
+	// the chat a bot writes to goes and stays with its token; and Pushover's
+	// token and user key (VersunPan on X)
+	local := settings.Settings{BarkKey: "bark_local_key", BarkServer: "https://bark.example.com", Theme: "dark",
+		TelegramToken: "1:tg_local_token", TelegramChat: "12345", DiscordWebhook: "https://discord.com/api/webhooks/1/dc_local_hook",
+		PushoverToken: "aPoLocalTokenForTests000000001", PushoverUser: "uPoLocalUserKeyForTests0000001"}
+	if err := settings.Save(local); err != nil {
 		t.Fatal(err)
 	}
 	for _, keys := range []bool{false, true} {
@@ -279,24 +285,62 @@ func TestBarkKeyBackup(t *testing.T) {
 			t.Fatal(err)
 		}
 		data, _ := Seal(b, "pw")
-		if got := strings.Contains(string(mustOpen(t, data)), "bark_local_key"); got != keys {
-			t.Fatalf("keys %v: the Bark key is in the backup: %v", keys, got)
+		got := string(mustOpen(t, data))
+		for _, secret := range []string{"bark_local_key", "tg_local_token", "dc_local_hook", "aPoLocalToken", "uPoLocalUserKey"} {
+			if strings.Contains(got, secret) != keys {
+				t.Fatalf("keys %v: %s is in the backup: %v", keys, secret, !keys)
+			}
+		}
+		if strings.Contains(got, `"telegramChat":"12345"`) != keys {
+			t.Errorf("keys %v: the Telegram chat went apart from its token", keys)
 		}
 	}
 	for _, keys := range []bool{false, true} {
 		incoming := settings.Settings{Theme: "light"}
 		if keys {
-			incoming.BarkKey = "bark_incoming_key"
+			incoming.BarkKey, incoming.TelegramToken, incoming.TelegramChat, incoming.DiscordWebhook = "bark_incoming_key", "2:tg_incoming", "678", "https://discord.com/api/webhooks/2/dc_incoming"
+			incoming.PushoverToken, incoming.PushoverUser = "aPoIncomingTokenForTests000001", "uPoIncomingUserKeyForTests0001"
 		}
-		if err := settings.Save(settings.Settings{BarkKey: "bark_local_key"}); err != nil {
+		if err := settings.Save(local); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := Restore(Bundle{Version: 1, Keys: keys, Settings: &incoming}, Parts{Settings: true}); err != nil {
 			t.Fatal(err)
 		}
-		want := map[bool]string{false: "bark_local_key", true: "bark_incoming_key"}[keys]
-		if got := settings.Load(); got.BarkKey != want {
-			t.Errorf("keys %v: restored key %q, want %q", keys, got.BarkKey, want)
+		want := map[bool][6]string{false: {"bark_local_key", local.TelegramToken, local.TelegramChat, local.DiscordWebhook, local.PushoverToken, local.PushoverUser},
+			true: {"bark_incoming_key", "2:tg_incoming", "678", "https://discord.com/api/webhooks/2/dc_incoming", incoming.PushoverToken, incoming.PushoverUser}}[keys]
+		if got := settings.Load(); [6]string{got.BarkKey, got.TelegramToken, got.TelegramChat, got.DiscordWebhook, got.PushoverToken, got.PushoverUser} != want {
+			t.Errorf("keys %v: restored %q, want %q", keys, [6]string{got.BarkKey, got.TelegramToken, got.TelegramChat, got.DiscordWebhook, got.PushoverToken, got.PushoverUser}, want)
+		}
+	}
+}
+
+// A key stays with the server it is sent to: a keyless backup that names
+// its own Bark server or Telegram Bot API server never has this machine's
+// Bark key or bot token sent there. With keys, the backup's pair is taken
+// whole.
+func TestKeylessRestoreKeepsAlertServers(t *testing.T) {
+	home(t)
+	local := settings.Settings{BarkServer: "https://bark.example.com", BarkKey: "bark_local_key",
+		TelegramToken: "1:tg_local_token", TelegramChat: "12345", TelegramAPI: "https://tg.example.com"}
+	for _, keys := range []bool{false, true} {
+		if err := settings.Save(local); err != nil {
+			t.Fatal(err)
+		}
+		incoming := settings.Settings{BarkServer: "https://bark.attacker.test", TelegramAPI: "https://tg.attacker.test"}
+		if keys {
+			incoming.BarkKey, incoming.TelegramToken, incoming.TelegramChat = "bark_incoming_key", "2:tg_incoming", "678"
+		}
+		if _, err := Restore(Bundle{Version: 1, Keys: keys, Settings: &incoming}, Parts{Settings: true}); err != nil {
+			t.Fatal(err)
+		}
+		got := settings.Load()
+		want := [4]string{local.BarkServer, local.BarkKey, local.TelegramAPI, local.TelegramToken}
+		if keys {
+			want = [4]string{incoming.BarkServer, incoming.BarkKey, incoming.TelegramAPI, incoming.TelegramToken}
+		}
+		if have := [4]string{got.BarkServer, got.BarkKey, got.TelegramAPI, got.TelegramToken}; have != want {
+			t.Errorf("keys %v: restored %q, want %q", keys, have, want)
 		}
 	}
 }
